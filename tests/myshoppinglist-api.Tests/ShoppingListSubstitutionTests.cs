@@ -126,7 +126,7 @@ public class ShoppingListSubstitutionTests
     [PostgreSqlFact]
     public async Task Endpoint_requires_session_browser_protection_and_explicit_version()
     {
-        await using var f = await Fixture.CreateAsync(); await using var app = new ApiFactory(f); using var client = await app.ClientAsync();
+        await using var f = await Fixture.CreateAsync(registeredAccount: true); await using var app = new ApiFactory(f); using var client = await app.ClientAsync();
         using var anonymous = app.CreateClient(); var path = $"/api/shopping-lists/{f.List.Scope.ListId}/items/{f.List.ItemId}/substitutions/1";
         var item = await f.List.ItemAsync(); var request = new ShoppingListSubstitutionRequest(f.Account, f.Coles.Id, 2, item.UpdatedDate);
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PutAsJsonAsync(path, request)).StatusCode);
@@ -150,9 +150,9 @@ public class ShoppingListSubstitutionTests
         public ShoppingListSubstitutionService Service => new(Db, List.Scope.Clock);
         public InStoreShoppingService InStore => new(Db, List.Scope.Clock, new());
         private Fixture(IsolatedDatabaseScope isolated, ListFixture list) { this.isolated = isolated; List = list; }
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(bool registeredAccount = false)
         {
-            var isolated = await IsolatedDatabaseScope.CreateAsync(); var f = new Fixture(isolated, await ListFixture.CreateAsync());
+            var isolated = await IsolatedDatabaseScope.CreateAsync(); var f = new Fixture(isolated, await ListFixture.CreateAsync(registeredAccount));
             var now = f.List.Scope.Clock.Now.UtcDateTime; var item = await f.Db.ShoppingListProducts.Include(i => i.Product).SingleAsync(i => i.Id == f.List.ItemId);
             item.Product.Name = "Bakers Life Light Rye Bread 680g"; item.Product.Brand = "Bakers Life"; item.Product.Variant = null;
             item.Product.PackSize = 680; item.Product.PackUnit = "g"; item.Product.PackQuantity = 1;

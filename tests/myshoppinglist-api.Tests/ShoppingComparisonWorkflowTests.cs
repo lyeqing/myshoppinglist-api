@@ -31,7 +31,7 @@ public class ShoppingComparisonWorkflowTests
     public Task Registered_customer_completes_comparison_workflow() => WorkflowAsync(false);
 
     [PostgreSqlFact]
-    public Task Trial_customer_completes_comparison_workflow() => WorkflowAsync(true);
+    public Task Legacy_trial_customer_cannot_access_or_change_comparison_workflow() => WorkflowAsync(true);
 
     private static async Task WorkflowAsync(bool trial)
     {
@@ -78,6 +78,23 @@ public class ShoppingComparisonWorkflowTests
         var refreshPath = $"/api/shopping-lists/{list.Id}/refresh-prices";
         var productRefreshPath = $"/api/shopping-lists/{list.Id}/items/{item.Id}/refresh-prices";
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(planPath)).StatusCode);
+        if (trial)
+        {
+            var pricesBefore = await db.ShopProductPrices.CountAsync();
+            foreach (var path in new[] { planPath, storePath, "/api/account/shopping-preferences" })
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(path)).StatusCode);
+            foreach (var path in new[] { refreshPath, productRefreshPath })
+                Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(path, new { })).StatusCode);
+            var saved = await db.ShoppingListProducts.AsNoTracking().SingleAsync(i => i.Id == item.Id);
+            Assert.Equal(2, saved.Quantity); Assert.Equal("Keep my usual product", saved.Notes);
+            Assert.Equal(pricesBefore, await db.ShopProductPrices.CountAsync());
+            Assert.Empty(await db.ColesExtensionTasks.ToArrayAsync());
+            Assert.Empty(await db.ProductImportJobs.ToArrayAsync());
+            Assert.Empty(await db.PackDiscoveryJobs.ToArrayAsync());
+            Assert.Empty(await db.BrandDiscoveryJobs.ToArrayAsync());
+            Assert.True((await db.UserAccounts.AsNoTracking().SingleAsync(a => a.Id == customer.Id)).IsTrial);
+            return;
+        }
         var reviewPath = $"/api/admin/product-alternatives/{original.Id}/{brand.Id}";
         var context = (await adminClient.GetFromJsonAsync<BrandAlternativeReviewContext>(reviewPath))!;
         using var review = await adminClient.PutAsJsonAsync(reviewPath, new BrandAlternativeReviewRequest(true,

@@ -213,7 +213,7 @@ public class PackDiscoveryTests
     [PostgreSqlFact]
     public async Task Endpoints_require_session_browser_protection_and_expected_account()
     {
-        await using var isolated = await IsolatedDatabaseScope.CreateAsync(); await using var f = await ListFixture.CreateAsync();
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync(); await using var f = await ListFixture.CreateAsync(registeredAccount: true);
         await Seed(f); await using var app = new ApiFactory(f); using var client = await app.ClientAsync(); using var anonymous = app.CreateClient();
         var path = $"/api/shopping-lists/{f.Scope.ListId}/items/{f.ItemId}/pack-discovery";
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(path)).StatusCode);

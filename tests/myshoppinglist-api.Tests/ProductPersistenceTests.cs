@@ -228,12 +228,16 @@ internal sealed class PersistenceScope : IAsyncDisposable
             NullLogger<SourceProductPersistenceService>.Instance);
     }
 
-    public static async Task<PersistenceScope> CreateAsync()
+    public static async Task<PersistenceScope> CreateAsync(bool registeredAccount = false)
     {
         var scope = new PersistenceScope();
         scope._transaction = await scope.Db.Database.BeginTransactionAsync();
         var now = scope.Clock.GetUtcNow();
-        var user = new UserAccount { IsTrial = true, DisplayName = scope.Code, ExpiresDate = now.UtcDateTime.AddHours(3), CreatedDate = now.UtcDateTime, UpdatedDate = now.UtcDateTime };
+        var user = new UserAccount { IsTrial = !registeredAccount, DisplayName = scope.Code,
+            Email = registeredAccount ? scope.Code + "@example.test" : null,
+            PasswordHash = registeredAccount ? "fixture" : null, PasswordSalt = registeredAccount ? "fixture" : null,
+            ExpiresDate = registeredAccount ? null : now.UtcDateTime.AddHours(3),
+            CreatedDate = now.UtcDateTime, UpdatedDate = now.UtcDateTime };
         var list = new ShoppingList { UserAccount = user, Name = scope.Code, CreatedDate = now.UtcDateTime, UpdatedDate = now.UtcDateTime };
         scope.Db.Add(list); await scope.Db.SaveChangesAsync();
         scope.UserId = user.Id; scope.ListId = list.Id;

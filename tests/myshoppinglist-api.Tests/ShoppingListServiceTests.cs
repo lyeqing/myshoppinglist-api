@@ -369,9 +369,9 @@ internal sealed class ListFixture : IAsyncDisposable
     private readonly List<long> extraProducts = [];
     public ShoppingListService Service => new(Scope.Db, Scope.Clock);
     private ListFixture(PersistenceScope scope, long itemId) { Scope = scope; ItemId = itemId; }
-    public static async Task<ListFixture> CreateAsync()
+    public static async Task<ListFixture> CreateAsync(bool registeredAccount = false)
     {
-        var scope = await PersistenceScope.CreateAsync();
+        var scope = await PersistenceScope.CreateAsync(registeredAccount);
         try
         {
             var saved = await scope.SaveAsync();

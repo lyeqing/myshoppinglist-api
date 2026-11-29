@@ -107,8 +107,7 @@ public sealed class PersonalRetailerComparisonTests
         await using var f = await CaptureApiScope.CreateAsync();
         using var client = await f.ClientAsync(f.First.Id);
         using var logs = new ComparisonLogs();
-        var saved = (await (await client.PostAsJsonAsync("/api/user-extension/captures", f.Request()))
-            .Content.ReadFromJsonAsync<PersonalProductCaptureResponse>())!;
+        var saved = await ReadSuccessAsync<PersonalProductCaptureResponse>(client.PostAsJsonAsync("/api/user-extension/captures", f.Request()));
         using var scope = f.Api.Services.CreateScope();
         var service = ActivatorUtilities.CreateInstance<PersonalRetailerComparisonService>(scope.ServiceProvider, logs.Logger);
         var run = await service.StartAsync(f.First.Id, saved.JobId, default);
@@ -324,7 +323,7 @@ public sealed class PersonalRetailerComparisonTests
         var start = new PersonalComparisonStart(saved.JobId);
         var response = await client.PostAsJsonAsync(Path, start); response.EnsureSuccessStatusCode();
         var run = (await response.Content.ReadFromJsonAsync<PersonalComparisonResponse>())!;
-        var repeated = (await (await client.PostAsJsonAsync(Path, start)).Content.ReadFromJsonAsync<PersonalComparisonResponse>())!;
+        var repeated = await ReadSuccessAsync<PersonalComparisonResponse>(client.PostAsJsonAsync(Path, start));
         Assert.Equal(run.Id, repeated.Id);
         var search = new PersonalComparisonResult(run.Work!.StepToken, run.Work.Url, true, Links: [Woolworths]);
         run = await Result(client, run.Id, search);
@@ -345,7 +344,7 @@ public sealed class PersonalRetailerComparisonTests
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync($"{Path}/{run.Id}/result",
             new PersonalComparisonResult(after.Work.StepToken, after.Work.Url, true, Links: [], EmptyConfirmed: true))).StatusCode);
         Assert.Single(await f.Db.ShoppingListProducts.ToArrayAsync());
-        var retry = (await (await client.PostAsJsonAsync($"{Path}/{run.Id}/retry", new { })).Content.ReadFromJsonAsync<PersonalComparisonResponse>())!;
+        var retry = await ReadSuccessAsync<PersonalComparisonResponse>(client.PostAsJsonAsync($"{Path}/{run.Id}/retry", new { }));
         Assert.Equal("Exact", retry.Retailers[0].Status); Assert.Equal("aldi", retry.Work!.Retailer);
     }
     [PostgreSqlFact]
@@ -354,9 +353,9 @@ public sealed class PersonalRetailerComparisonTests
         await using var f = await CaptureApiScope.CreateAsync();
         using var client = await f.ClientAsync(f.First.Id);
         using var other = await f.ClientAsync(f.Second.Id);
-        var saved = (await (await client.PostAsJsonAsync("/api/user-extension/captures", f.Request())).Content.ReadFromJsonAsync<PersonalProductCaptureResponse>())!;
+        var saved = await ReadSuccessAsync<PersonalProductCaptureResponse>(client.PostAsJsonAsync("/api/user-extension/captures", f.Request()));
         Assert.Equal(HttpStatusCode.NotFound, (await other.PostAsJsonAsync(Path, new PersonalComparisonStart(saved.JobId))).StatusCode);
-        var run = (await (await client.PostAsJsonAsync(Path, new PersonalComparisonStart(saved.JobId))).Content.ReadFromJsonAsync<PersonalComparisonResponse>())!;
+        var run = await ReadSuccessAsync<PersonalComparisonResponse>(client.PostAsJsonAsync(Path, new PersonalComparisonStart(saved.JobId)));
         Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"{Path}/{run.Id}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await other.PostAsJsonAsync($"{Path}/{run.Id}/cancel", new { })).StatusCode);
         run = await Result(client, run.Id, new(run.Work!.StepToken, run.Work.Url, false, ErrorCode: "retailer_access_restricted"));
@@ -376,10 +375,10 @@ public sealed class PersonalRetailerComparisonTests
     {
         await using var f = await CaptureApiScope.CreateAsync();
         using var client = await f.ClientAsync(f.First.Id);
-        var saved = (await (await client.PostAsJsonAsync("/api/user-extension/captures", f.Request())).Content.ReadFromJsonAsync<PersonalProductCaptureResponse>())!;
+        var saved = await ReadSuccessAsync<PersonalProductCaptureResponse>(client.PostAsJsonAsync("/api/user-extension/captures", f.Request()));
         await f.Db.ShoppingListProducts.Where(i => i.Id == saved.ShoppingListProductId)
             .ExecuteUpdateAsync(s => s.SetProperty(i => i.Quantity, 7).SetProperty(i => i.Notes, "Keep my notes"));
-        var run = (await (await client.PostAsJsonAsync(Path, new PersonalComparisonStart(saved.JobId))).Content.ReadFromJsonAsync<PersonalComparisonResponse>())!;
+        var run = await ReadSuccessAsync<PersonalComparisonResponse>(client.PostAsJsonAsync(Path, new PersonalComparisonStart(saved.JobId)));
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync($"{Path}/{run.Id}/result",
             new PersonalComparisonResult(run.Work!.StepToken, run.Work.Url, true, Links: ["https://unrelated.example/product/1"]))).StatusCode);
         while (run.Work!.Retailer == "woolworths")
@@ -456,6 +455,13 @@ public sealed class PersonalRetailerComparisonTests
         public List<LogEvent> Entries { get; } = [];
         public Action<LogEvent>? OnEmit { get; set; }
         public void Emit(LogEvent entry) { Entries.Add(entry); OnEmit?.Invoke(entry); }
+    }
+
+    private static async Task<T> ReadSuccessAsync<T>(Task<HttpResponseMessage> pending)
+    {
+        using var response = await pending;
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<T>())!;
     }
 
     private static async Task<PersonalComparisonResponse> Result(HttpClient client, long id, PersonalComparisonResult result)

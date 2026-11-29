@@ -218,7 +218,7 @@ public sealed class PersonalProductCaptureApiTests
     }
 
     [PostgreSqlFact]
-    public async Task Extension_origin_cookie_request_protection_and_trial_expiry_remain_enforced()
+    public async Task Extension_origin_cookie_request_protection_and_session_expiry_remain_enforced()
     {
         await using var f = await CaptureApiScope.CreateAsync();
         using var client = await f.ClientAsync(f.First.Id);
@@ -232,8 +232,35 @@ public sealed class PersonalProductCaptureApiTests
         Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync(Path, f.Request())).StatusCode);
         client.DefaultRequestHeaders.Add(CookieRequestProtection.HeaderName, "1");
         Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync(Path, f.Request())).StatusCode);
-        await f.Db.UserAccounts.Where(a => a.Id == f.First.Id).ExecuteUpdateAsync(s => s.SetProperty(a => a.ExpiresDate, f.Clock.Now.UtcDateTime.AddSeconds(-1)));
+        var tokenHash = SessionToken.Hash(token!);
+        await f.Db.UserSessions.Where(s => s.TokenHash == tokenHash).ExecuteUpdateAsync(s => s.SetProperty(session => session.ExpiresDate, f.Clock.Now.UtcDateTime.AddSeconds(-1)));
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(Path, f.Request())).StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task Legacy_trial_cookie_and_bearer_cannot_capture_preview_or_start_comparisons()
+    {
+        await using var f = await CaptureApiScope.CreateAsync(legacyTrial: true);
+        using var client = await f.ClientAsync(f.First.Id);
+        var token = client.DefaultRequestHeaders.Authorization!.Parameter;
+        var request = f.Request();
+        foreach (var cookie in new[] { false, true })
+        {
+            if (cookie)
+            {
+                client.DefaultRequestHeaders.Authorization = null;
+                client.DefaultRequestHeaders.Add("Cookie", SessionCookie.Name + "=" + token);
+            }
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/auth/me")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(Path, request)).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync(Path + "/preview",
+                new PersonalProductPreviewRequest(request.Url, request.Evidence, request.ObservedAt))).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/user-extension/comparisons", new PersonalComparisonStart(1))).StatusCode);
+        }
+        Assert.Empty(await f.Db.Products.ToArrayAsync());
+        Assert.Empty(await f.Db.ProductImportJobs.ToArrayAsync());
+        Assert.Empty(await f.Db.PersonalRetailerComparisons.ToArrayAsync());
+        Assert.True((await f.Db.UserAccounts.AsNoTracking().SingleAsync(a => a.Id == f.First.Id)).IsTrial);
     }
 
     [PostgreSqlFact]
@@ -321,14 +348,17 @@ internal sealed class CaptureApiScope : IAsyncDisposable
         Db = new(new DbContextOptionsBuilder<MyShoppingListDbContext>().UseNpgsql(ConnectionString).Options);
         Api = new CaptureFactory(this, enabled, rateLimit);
     }
-    public static async Task<CaptureApiScope> CreateAsync(bool enabled = true, int rateLimit = 100)
+    public static async Task<CaptureApiScope> CreateAsync(bool enabled = true, int rateLimit = 100, bool legacyTrial = false)
     {
         var f = new CaptureApiScope(Environment.GetEnvironmentVariable("MYSHOPPINGLIST_TEST_CONNECTION")!, enabled, rateLimit);
         await f.SchemaCommand($"CREATE SCHEMA \"{f.schema}\"");
         try
         {
             await f.Db.Database.MigrateAsync();
-            f.First = new() { DisplayName = "Capture trial", IsTrial = true, ExpiresDate = f.Clock.Now.UtcDateTime.AddHours(3), CreatedDate = f.Clock.Now.UtcDateTime, UpdatedDate = f.Clock.Now.UtcDateTime };
+            f.First = new() { DisplayName = "Capture customer", IsTrial = legacyTrial,
+                Email = legacyTrial ? null : "capture-first@example.test", PasswordHash = legacyTrial ? null : "fixture",
+                PasswordSalt = legacyTrial ? null : "fixture", ExpiresDate = legacyTrial ? f.Clock.Now.UtcDateTime.AddHours(3) : null,
+                CreatedDate = f.Clock.Now.UtcDateTime, UpdatedDate = f.Clock.Now.UtcDateTime };
             f.Second = new() { DisplayName = "Capture registered", Email = "capture@example.test", PasswordHash = "fixture", PasswordSalt = "fixture", CreatedDate = f.Clock.Now.UtcDateTime, UpdatedDate = f.Clock.Now.UtcDateTime };
             f.FirstList = new() { UserAccount = f.First, Name = "First list", CreatedDate = f.Clock.Now.UtcDateTime, UpdatedDate = f.Clock.Now.UtcDateTime };
             f.SecondList = new() { UserAccount = f.Second, Name = "Second list", CreatedDate = f.Clock.Now.UtcDateTime, UpdatedDate = f.Clock.Now.UtcDateTime };

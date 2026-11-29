@@ -25,8 +25,8 @@ public class ShoppingListEndpointTests
     [PostgreSqlFact]
     public async Task List_management_routes_enforce_tier_ownership_versions_and_request_protection()
     {
-        await using var f = await ListFixture.CreateAsync();
-        await using var other = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
+        await using var other = await ListFixture.CreateAsync(registeredAccount: true);
         await ShoppingListServiceTests.RegisterFixtureAsync(f, false);
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync();
@@ -55,8 +55,8 @@ public class ShoppingListEndpointTests
     [PostgreSqlFact]
     public async Task Planning_and_delete_routes_require_ownership_session_and_request_protection()
     {
-        await using var f = await ListFixture.CreateAsync();
-        await using var other = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
+        await using var other = await ListFixture.CreateAsync(registeredAccount: true);
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync();
         using var anonymous = app.CreateClient();
@@ -89,7 +89,7 @@ public class ShoppingListEndpointTests
     [PostgreSqlFact]
     public async Task Owner_can_read_update_hide_restore_and_detect_stale_edits()
     {
-        await using var f = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync();
         var response = await client.GetAsync(Route(f));
@@ -112,8 +112,8 @@ public class ShoppingListEndpointTests
     [PostgreSqlFact]
     public async Task Authentication_ownership_and_browser_request_protection_apply_to_edits()
     {
-        await using var f = await ListFixture.CreateAsync();
-        await using var other = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
+        await using var other = await ListFixture.CreateAsync(registeredAccount: true);
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync();
         using var anonymous = app.CreateClient();
@@ -139,7 +139,7 @@ public class ShoppingListEndpointTests
     [PostgreSqlFact]
     public async Task Invalid_json_missing_fields_and_validation_errors_do_not_edit_the_item()
     {
-        await using var f = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync();
         var item = await f.ItemAsync();

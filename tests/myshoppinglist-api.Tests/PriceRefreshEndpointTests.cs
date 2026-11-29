@@ -20,8 +20,8 @@ public class PriceRefreshEndpointTests
     public async Task Refresh_endpoints_enforce_authentication_ownership_validation_and_return_counts()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
-        await using var f = await ListFixture.CreateAsync();
-        await using var other = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
+        await using var other = await ListFixture.CreateAsync(registeredAccount: true);
         await f.Scope.Db.ShopProducts.Where(m => m.ShopProductCode == f.Scope.Code)
             .ExecuteUpdateAsync(s => s.SetProperty(m => m.ProductUrl, "https://www.coles.com.au/product/" + Random.Shared.NextInt64(100000000, 900000000)));
         await using var app = new ListApiFactory(f);
@@ -51,7 +51,7 @@ public class PriceRefreshEndpointTests
     public async Task Product_and_list_refresh_separate_current_and_checked_unavailable_prices()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
-        await using var f = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
         var now = f.Scope.Clock.Now.UtcDateTime;
         now = now.AddTicks(-(now.Ticks % 10)); // PostgreSQL stores microsecond precision.
         var item = await f.ItemAsync();

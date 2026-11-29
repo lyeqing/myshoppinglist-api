@@ -131,14 +131,14 @@ public class ShoppingPreferencesTests
     public async Task Settings_api_requires_session_protection_and_filters_new_import_jobs()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
-        await using var f = await ListFixture.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(registeredAccount: true);
         await using var other = await ListFixture.CreateAsync();
         await using var app = new ListApiFactory(f);
         using var client = await app.ClientAsync(); using var anonymous = app.CreateClient();
         Assert.False(app.Services.GetRequiredService<IOptions<UserExtensionOptions>>().Value.PersonalCapturesEnabled);
         const string path = "/api/account/shopping-preferences";
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(path)).StatusCode);
-        var response = await client.GetAsync(path); Assert.True(response.Headers.CacheControl!.NoStore);
+        var response = await client.GetAsync(path); Assert.Equal(HttpStatusCode.OK, response.StatusCode); Assert.True(response.Headers.CacheControl!.NoStore);
         var view = (await response.Content.ReadFromJsonAsync<ShoppingPreferencesResponse>())!;
         Assert.Contains(view.AvailableShops, s => s.Code == "coles" && s.ComparisonSupported);
         Assert.Contains(view.AvailableShops, s => s.Code == "aldi" && !s.ComparisonSupported);
@@ -162,16 +162,23 @@ public class ShoppingPreferencesTests
     }
 
     [PostgreSqlFact]
-    public async Task Trial_conversion_preserves_store_choices_and_comparison_defaults()
+    public async Task Legacy_trial_registration_is_rejected_without_changing_account_or_store_choices()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
         await using var f = await ListFixture.CreateAsync();
         await Choose(f, 2, 3);
         await using var app = new ListApiFactory(f); using var client = await app.ClientAsync();
+        var accountsBefore = await f.Scope.Db.UserAccounts.CountAsync();
+        var sessionsBefore = await f.Scope.Db.UserSessions.CountAsync();
+        var before = await Preferences(f).ReadAsync(f.Scope.UserId, default);
         var registered = await client.PostAsJsonAsync("/api/auth/register", new RegisterRequest(Guid.NewGuid() + "@example.test", "Abcdef1!", "Shopper"));
-        Assert.Equal(HttpStatusCode.Created, registered.StatusCode);
-        var session = (await registered.Content.ReadFromJsonAsync<CurrentSessionResponse>())!;
-        Assert.Equal(f.Scope.UserId, session.Account.Id); Assert.False(session.Account.IsTrial);
+        Assert.Equal(HttpStatusCode.Unauthorized, registered.StatusCode);
+        Assert.Equal(accountsBefore, await f.Scope.Db.UserAccounts.CountAsync());
+        Assert.Equal(sessionsBefore, await f.Scope.Db.UserSessions.CountAsync());
+        var account = await f.Scope.Db.UserAccounts.AsNoTracking().SingleAsync(a => a.Id == f.Scope.UserId);
+        Assert.True(account.IsTrial); Assert.Null(account.Email); Assert.Null(account.PasswordHash);
+        var after = await Preferences(f).ReadAsync(f.Scope.UserId, default);
+        Assert.Equal(JsonSerializer.Serialize(before), JsonSerializer.Serialize(after));
         var prefs = await Preferences(f).ReadAsync(f.Scope.UserId, default);
         Assert.True(prefs.CompareOnlyPreferredShops); Assert.Equal([2L, 3L], prefs.Shops.Select(s => s.ShopId)); Assert.True(prefs.IncludeDifferentPackSizes); Assert.False(prefs.IncludeDifferentBrands);
     }

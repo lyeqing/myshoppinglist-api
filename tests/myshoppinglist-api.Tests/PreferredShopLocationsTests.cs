@@ -184,7 +184,7 @@ public class PreferredShopLocationsTests
     {
         await using var f = await Fixture.CreateAsync(); var id = await f.BranchAsync("api");
         var token = new string('d', 64); var otherToken = new string('e', 64);
-        foreach (var pair in new[] { (f.Customer.Id, token), (f.Trial.Id, otherToken) })
+        foreach (var pair in new[] { (f.Customer.Id, token), (f.OtherCustomer.Id, otherToken) })
             f.Db.UserSessions.Add(new() { UserAccountId = pair.Id, TokenHash = SessionToken.Hash(pair.Item2), CreatedDate = f.Clock.Now.UtcDateTime, ExpiresDate = f.Clock.Now.UtcDateTime.AddHours(2) });
         await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear();
         await using var app = new ContributionTestApp(f.Admin.Id); using var client = app.CreateClient();
@@ -204,6 +204,12 @@ public class PreferredShopLocationsTests
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", otherToken);
         Assert.Empty((await client.GetFromJsonAsync<ShoppingPreferencesResponse>(endpoint))!.Branches);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync(endpoint, Request(body, []))).StatusCode);
+        var trialToken = new string('f', 64);
+        f.Db.UserSessions.Add(new() { UserAccountId = f.Trial.Id, TokenHash = SessionToken.Hash(trialToken), CreatedDate = f.Clock.Now.UtcDateTime, ExpiresDate = f.Clock.Now.UtcDateTime.AddHours(2) });
+        await f.Db.SaveChangesAsync();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", trialToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(endpoint)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PutAsJsonAsync(endpoint, Request(body, []))).StatusCode);
     }
 
     [PostgreSqlFact]
@@ -321,6 +327,7 @@ public class PreferredShopLocationsTests
         public PersistenceClock Clock { get; } = new() { Now = DateTimeOffset.UtcNow };
         public UserAccount Admin { get; } = AdminAccountTests.TestAccount();
         public UserAccount Customer { get; } = AdminAccountTests.TestAccount();
+        public UserAccount OtherCustomer { get; } = AdminAccountTests.TestAccount();
         public UserAccount Trial { get; } = new() { IsTrial = true, DisplayName = "Branch trial", ExpiresDate = DateTime.UtcNow.AddHours(1), CreatedDate = DateTime.UtcNow, UpdatedDate = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc) };
         public ShoppingPreferencesService Preferences => Service(Db);
         public ShoppingPreferencesService Service(MyShoppingListDbContext db) => new(db, Clock, new RetailerProviderRegistry([]));
@@ -328,7 +335,7 @@ public class PreferredShopLocationsTests
         public static async Task<Fixture> CreateAsync()
         {
             var isolation = await IsolatedDatabaseScope.CreateAsync(); var f = new Fixture(isolation);
-            try { f.Db.AddRange(f.Admin, f.Customer, f.Trial); await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear(); return f; }
+            try { f.Db.AddRange(f.Admin, f.Customer, f.OtherCustomer, f.Trial); await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear(); return f; }
             catch { await f.DisposeAsync(); throw; }
         }
         public Task<ShoppingPreferencesResponse> ViewAsync() => Preferences.ReadAsync(Customer.Id, default);

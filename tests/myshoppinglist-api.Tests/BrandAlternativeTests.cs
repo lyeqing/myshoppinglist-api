@@ -229,7 +229,7 @@ public class BrandAlternativeTests
     [PostgreSqlFact]
     public async Task Endpoint_enforces_admin_identity_validates_requests_and_disables_caching()
     {
-        await using var f = await Fixture.CreateAsync();
+        await using var f = await Fixture.CreateAsync(registeredAccount: true);
         var adminToken = new string('a', 64); var userToken = new string('b', 64);
         f.Db.UserSessions.AddRange(Session(f.AdminId, adminToken), Session(f.AccountId, userToken));
         await f.Db.SaveChangesAsync();
@@ -320,7 +320,7 @@ public class BrandAlternativeTests
     [PostgreSqlFact]
     public async Task Search_endpoint_requires_administrator_and_rejects_ambiguous_queries()
     {
-        await using var f = await Fixture.CreateAsync();
+        await using var f = await Fixture.CreateAsync(registeredAccount: true);
         var token = new string('a', 64); var user = new string('b', 64);
         f.Db.UserSessions.AddRange(Session(f.AdminId, token), Session(f.AccountId, user)); await f.Db.SaveChangesAsync();
         await using var app = new ContributionTestApp(f.AdminId); using var client = app.CreateClient();
@@ -350,12 +350,12 @@ public class BrandAlternativeTests
         public Product Alternative { get; private set; } = null!;
         public BrandAlternativeService Service => new(Db, List.Scope.Clock, Options.Create(new AdminOptions { AccountIds = [AdminId] }));
         private Fixture(IsolatedDatabaseScope isolation, ListFixture list) { this.isolation = isolation; List = list; }
-        public static async Task<Fixture> CreateAsync()
+        public static async Task<Fixture> CreateAsync(bool registeredAccount = false)
         {
             var isolation = await IsolatedDatabaseScope.CreateAsync();
             try
             {
-                var f = new Fixture(isolation, await ListFixture.CreateAsync());
+                var f = new Fixture(isolation, await ListFixture.CreateAsync(registeredAccount));
                 var now = f.List.Scope.Clock.Now.UtcDateTime;
                 f.Original = await f.Db.Products.SingleAsync(p => p.Id == (f.Db.ShoppingListProducts.Where(i => i.Id == f.List.ItemId).Select(i => i.ProductId).Single()));
                 f.Original.Name = "Acme Original Coffee 500g"; f.Original.Brand = "Acme"; f.Original.Variant = null;

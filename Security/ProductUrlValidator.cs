@@ -44,7 +44,11 @@ public sealed class ProductUrlValidator(RetailerCatalog catalog)
             return new(ProductUrlValidationError.InvalidUrl);
 
         var text = input.Trim();
-        if (text.Any(char.IsWhiteSpace) || !Uri.TryCreate(text, UriKind.Absolute, out var uri))
+        // Unix root paths can become absolute file URIs. Require an explicit
+        // scheme before platform-dependent parsing so relative input stays invalid.
+        var schemeEnd = text.IndexOf(':');
+        if (schemeEnd <= 0 || !Uri.CheckSchemeName(text[..schemeEnd])
+            || text.Any(char.IsWhiteSpace) || !Uri.TryCreate(text, UriKind.Absolute, out var uri))
             return new(ProductUrlValidationError.InvalidUrl);
         if (uri.Scheme != Uri.UriSchemeHttps)
             return new(ProductUrlValidationError.HttpsRequired);
