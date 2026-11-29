@@ -1,0 +1,2 @@
+# Separate backup-only key; never reuse a deployment or personal SSH key.
+restrict,command="/usr/local/libexec/myshoppinglist/export-backup.py" ssh-ed25519 REPLACE_PUBLIC_KEY myshoppinglist-backup-pull

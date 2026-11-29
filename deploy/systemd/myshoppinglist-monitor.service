@@ -1,11 +1,17 @@
 [Unit]
-Description=MyShoppingList local service and resource checks
+Description=MyShoppingList host and application checks
 After=network.target
+OnFailure=myshoppinglist-notify@%n.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/libexec/myshoppinglist/verify-deployment.sh frontend
-ExecStart=/usr/bin/bash -c 'test "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -lt 85'
-ExecStart=/usr/bin/bash -c 'test -n "$(find /var/backups/myshoppinglist -maxdepth 1 -name "*.dump" -mmin -1560 -print -quit)"'
+EnvironmentFile=/etc/myshoppinglist/monitor.env
+ExecStart=/usr/local/libexec/myshoppinglist/monitor.py
 TimeoutStartSec=3min
 UMask=0077
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/myshoppinglist/monitor

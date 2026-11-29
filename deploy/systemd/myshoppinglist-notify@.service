@@ -1,0 +1,15 @@
+[Unit]
+Description=MyShoppingList host failure notification for %i
+After=network.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/myshoppinglist/monitor.env
+ExecStart=/usr/local/libexec/myshoppinglist/notify.py --failed-unit %i
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/myshoppinglist/monitor
+TimeoutStartSec=2min

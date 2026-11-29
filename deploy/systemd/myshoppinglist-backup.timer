@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily MyShoppingList database backup
+Description=Daily MyShoppingList backup (7 daily and 4 weekly retention)
 
 [Timer]
 OnCalendar=*-*-* 16:30:00 UTC

@@ -17,6 +17,7 @@ Inspected 29 November 2026: OVH Sydney `139.99.238.160`, Ubuntu 26.04.1 x64, Nod
 | --- | --- |
 | `msl-web`, `msl-api` | Separate non-login runtime accounts without sudo |
 | `msl-deploy-web`, `msl-deploy-api` | Separate deployment keys; forced command, no forwarding/PTY/general shell through these keys |
+| `msl-backup-pull` | Separate forced-command SSH identity; only catalog/checksum/encrypted download, no shell/forwarding/deployment |
 | `/srv/myshoppinglist/{frontend,backend}/releases/<sha>` | Root-owned code; only frontend `.next/cache` writable by msl-web |
 | Component `current`, `previous` | Root-owned activation/rollback links |
 | `/usr/local/libexec/myshoppinglist/` | Root-owned deployment and maintenance scripts |
@@ -24,7 +25,9 @@ Inspected 29 November 2026: OVH Sydney `139.99.238.160`, Ubuntu 26.04.1 x64, Nod
 | `/var/lib/myshoppinglist/keys` | msl-api 0700 persistent protected keys |
 | `/var/lib/myshoppinglist/migrations` | root:msl-api 0750; reviewed bundles also root:msl-api 0750 |
 | `/var/log/myshoppinglist/backend` | msl-api 0750; persistent across releases |
-| `/var/backups/myshoppinglist` | Root-only 0700; customer data and secrets |
+| `/var/backups/myshoppinglist` | Root-only 0700; completed `sets/<UTC-stamp>`, `daily`/`weekly` references and encrypted export cache |
+| `/var/lib/myshoppinglist/monitor` | Root-only SQLite incident/outbox state, independent of PostgreSQL |
+| `D:\Backups\MyShoppingList` | Optional Windows pull destination; current user/SYSTEM only, CMS-encrypted backup packages |
 
 ## Configuration and secrets
 
@@ -52,7 +55,7 @@ Bootstrap generates ingress credentials and a fresh RSA Data Protection PFX priv
 
 ## GitHub release policy — build on push, deploy on manual approval
 
-Direct pushes to main remain allowed. No mandatory PRs, merges, branch-protection approval or second reviewers are configured. Each repository has two independent workflows:
+Both repositories use `main` as their verified default branch (not `master`). Direct pushes to main remain allowed. No mandatory PRs, merges, branch-protection approval or second reviewers are configured. Each repository has two independent workflows:
 
 1. **Test and build** (`build.yml`) runs on every main push. It calls the existing security suite, builds on a GitHub Linux runner and uploads an immutable artifact tagged with commit SHA and attempt. It has no deployment steps or credentials. New pushes cancel obsolete builds, never production deployment.
 2. Review the successful build summary: commit, commit date, build date, change list and **build run ID**. Production remains unchanged after any number of pushes.
@@ -74,14 +77,14 @@ The forced SSH command accepts only `deploy <40-hex-sha> <64-hex-checksum>` and 
 
 | Component | Tested main revision | Successful Test and build run | Release artifact |
 | --- | --- | --- | --- |
-| Backend | `975abc572a2193703293808777823c1147cd852b` | [46246750458](https://github.com/lyeqing/myshoppinglist-api/actions/runs/46246750458), attempt 1 | `backend-975abc572a2193703293808777823c1147cd852b-1`, ID `15305085396` |
+| Backend | `886732cfd09ad9b5533952c056f507eb1bb8b790` | [46248468834](https://github.com/lyeqing/myshoppinglist-api/actions/runs/46248468834), attempt 1 | `backend-886732cfd09ad9b5533952c056f507eb1bb8b790-1`, ID `15305103325` |
 | Frontend | `893940f19c61e1597f7ff78712d1ca46c5c945a5` | [46242789694](https://github.com/lyeqing/myshoppinglist/actions/runs/46242789694), attempt 1 | `frontend-893940f19c61e1597f7ff78712d1ca46c5c945a5-1`, ID `15302955729` |
 
 Both runs passed their security/test gates and production Linux builds. Backend GitHub results: **3,187 passed, 0 failed, 6 expected opt-in skips (3,193 total)**; separate Windows URL regression: **85 passed, 0 failed**. All 43 failures from the original backend run have passing replacements/results in the isolated full local verification. Registered-only authentication remains unchanged; see [security testing](SECURITY_TESTING.md) for the repair evidence and skip limits.
 
 Both release archives were checked against GitHub's archive digest, package checksum, component/revision manifest and required entry point, with no private environment/local settings files or archive links. The backend selector also accepted its actual successful run through read-only API validation. Migration SQL/bundle generation is packaging evidence, not approval to execute either file. Manual SSH deployment, deployed health checks and rollback remain untested.
 
-Read-only review confirmed these revisions matched main and the artifacts were unexpired. Current expiry: frontend **29 December 2026, 19:00:53 Adelaide daylight time**; backend **29 December 2026, 19:56:31 Adelaide daylight time**. Recheck availability and select exact compatible build IDs at cutover; a later main push does not silently replace a selected release. Rebuild/revalidate if artifacts expire. Both repositories had **zero GitHub deployment records** at review.
+Read-only review confirmed these revisions matched main and the artifacts were unexpired. Current expiry: frontend **29 December 2026, 19:00:53 Adelaide daylight time**; backend **29 December 2026, 20:16:21 Adelaide daylight time**. Recheck availability and select exact compatible build IDs at cutover; a later main push does not silently replace a selected release. Rebuild/revalidate if artifacts expire. Both repositories had **zero GitHub deployment records** at review.
 
 Uncommitted backend admin/email changes and frontend admin/gateway/package changes are excluded from these releases. Do not build production from the dirty local tree or imply those edits were certified by CI. They require separate review, approval and successful builds if they are to be included.
 
@@ -128,8 +131,8 @@ Final approved cutover:
 
 Before requesting initial cutover approval, resolve and record:
 
-- An owner-controlled **off-server backup destination**, encrypted transfer/storage, retention and who holds the recovery key. No paid service is approved. Preserve the database dump together with the required key/config archives and verify checksums and an actual disposable restore from the recovered copy. VPS-local backups alone cannot recover VPS/disk loss.
-- An **external monitoring host/scheduler and alert destination**. Test readiness/HTTPS, stale backup and disk alerts, including delivery independent of the application database. Same-VPS checks cannot reliably detect/report total VPS loss; no external monitor or live email delivery has been activated.
+- The approved optional off-server destination is **`D:\Backups\MyShoppingList\`**, pulled by Windows when available. VPS backups and production never depend on it. The Linux-to-Windows encrypted synthetic recovery round trip has passed; export the Windows recovery certificate/PFX to a separately protected recovery location before relying on these copies after Windows profile/machine loss. An unavailable PC means off-server copies may be older than one day. VPS-local backups alone cannot recover VPS/disk loss; no guaranteed 24-hour off-server recovery point or four-hour recovery time is claimed.
+- Monitoring runs on the VPS using independent local state and Brevo STARTTLS, from `noreply@myshoppinglist.win` to `dev@myshoppinglist.win`. A fresh labelled test was marked Delivered by Brevo and receipt was confirmed by the owner on 29 November 2026. The approved dev forwarding route and targeted Brevo unblock resolved the earlier bounce. Same-VPS monitoring cannot report complete host/network loss. UptimeRobot Free is recommended for independent public website/API checks; account creation and monitor activation remain owner setup, not completed infrastructure.
 - A privately reviewed configuration checklist: verified administrator ID, database roles/grants, ingress consistency, persistent key access, origins/hosts and Cloudflare cache rules. Email/recovery, social, AI, billing and other optional services remain disabled as listed above unless separately configured, approved and validated. Preserved data does not imply these integrations are enabled.
 - A maintenance window, the two selected compatible build IDs, acceptance owner and explicit fallback decision. Preserve fresh Nginx/certificate/config backups and the enabled-site inventory. Keep existing personal SSH access available.
 
@@ -165,13 +168,41 @@ Prefer compatible additive schema changes. Destructive restores/down migrations 
 
 ## Maintenance
 
-- backup.sh creates root-only custom-format database dumps, separate key/config archives and checksums; verifies archive readability; retains 14 days locally. Enable its timer only after an initial restore check. Daily schedule is 16:30 UTC with jitter (03:00 Adelaide in daylight saving, 02:00 standard time).
-- VPS-local backups do not survive VPS/disk loss. Select an owner-controlled off-server destination, encrypt copies and test recovery there before claiming disaster recovery readiness. No paid destination is configured.
-- Local monitoring checks readiness, origin/public HTTPS, disk below 85% and backup age under 26 hours. Failed checks mark its systemd unit failed; no email is sent automatically. Use existing `tools/operations/uptime_probe.py` and SMTP helper on an approved external host/scheduler for independent outage alerts. Same-VPS monitoring cannot reliably report complete VPS loss. No external monitor/live transport is activated.
+- `backup.sh` publishes complete root-only sets containing `database.dump`, `keys-config.tgz`, `tables.jsonl` and `manifest.json`. Dump and UTC public-table fingerprints use the same exported PostgreSQL snapshot. Archive readability and SHA-256 baselines are checked before publication. Retain the newest **7 successful daily dates and 4 ISO weeks**: daily points to the latest success that UTC day; weekly points to its first success. Shared references avoid duplicate dumps; fewer sets exist until enough days/weeks have elapsed. Cleanup removes only unreferenced protocol-named sets/exports after a completed backup, never historical flat dumps or unrelated files. Daily schedule remains 16:30 UTC plus up to 10 minutes jitter (03:00 Adelaide daylight time, 02:00 standard time). Enable the timer only after separately approved database initialization and the initial restore/integrity check. Windows availability is irrelevant to this timer.
+- The optional Windows task `MyShoppingListBackupPull` runs at user logon and every four hours while logged on, catching up when available without waking the PC or storing a Windows password. It opens outbound SSH only. Separate backup credentials and the pinned VPS host key live under the protected destination `.ssh` directory. Only the public RSA recipient certificate is on the VPS. Exported packages use OpenSSL CMS AES-256 encryption; the private recovery key remains in the current Windows user certificate store. Pulls check remote SHA-256, decryption, exact archive members, manifest identity and all member hashes before atomic publication. Interrupted `.part` downloads never become backups; old protocol-named partial files are removed after a day. Local completed copies are never automatically pruned. Off-server backup freshness is opportunistic, not guaranteed while the PC is off.
+- `monitor.py` runs every five minutes after approved activation: website HTTP 200/HTML, API readiness, a read-only database connection, frontend/backend/PostgreSQL/Nginx service state, disk usage below 85%, available memory at least 10%, origin/public certificate validity with a 30-day expiry threshold, backup job failure and a complete backup no older than 26 hours. Freshness checks inspect metadata; full byte checks run during export/recovery. Alerts/recovery transitions are deduplicated in root-only SQLite; SMTP failures retain ordered retry state with a 15-minute retry delay and at most five sends per invocation. Flapping pending queues are bounded. Check execution success is distinct from healthy results; expected outages queue alerts without triggering a generic failure/recovery loop. Crashes use `OnFailure` notification units. SMTP always requires STARTTLS on 587 and the existing private Brevo credentials in root-only `monitor.env`. No application outbox/database is required for delivery. Timers remain disabled during preparation and the monitor exits without probes while activation is locked.
 - API files retain existing 10 MiB rolling limits and 14-file retention, using a persistent log symlink. Frontend uses journald. Nginx logs omit query strings/referrers/cookies/authentication. Verify installed logrotate rules cover new `/var/log/nginx/*.log` files; inspect journal/disk growth before changing shared host policy.
 - Keep current/previous and at least five successful releases. Older release deletion is manual: inspect canonical paths/active links, then approve removal of only obsolete SHA-named directories. Retained releases count toward disk monitoring.
 - Operational commands: systemctl status myshoppinglist-frontend/myshoppinglist-backend; journalctl -u myshoppinglist-backend; systemctl list-timers 'myshoppinglist-*'; df -h /; ss -lnt; nginx -t. Never print service environments/private payloads for diagnostics.
 - Rotate deployment keys independently; test replacements before removing old keys. Rotate shared ingress consistently across all three components during approved maintenance. Keep old decryption certificates until dependent keys/payloads/grants retire.
+
+## Windows recovery and external uptime setup
+
+The pull script is `tools/operations/pull_production_backups.ps1`; its installed copy is `D:\Backups\MyShoppingList\pull_production_backups.ps1`. Run it under the same Windows user who owns the recovery certificate. Manual retry:
+
+```powershell
+& 'D:\Backups\MyShoppingList\pull_production_backups.ps1' -IdentityFile 'D:\Backups\MyShoppingList\.ssh\backup_ed25519' -KnownHostsFile 'D:\Backups\MyShoppingList\.ssh\known_hosts'
+```
+
+**Recovery-key prerequisite:** export the certificate as a password-protected PFX to a separate protected recovery location, keep its password separately, and verify import/decryption under a disposable Windows profile before claiming recovery after loss of this PC. Do not upload the private PFX to the VPS, GitHub or chat. Only `backup-recipient.pem` belongs on the VPS. The owner exported a password-protected PFX to a separate external drive and reported no errors in a PFX-only, in-memory RSA decryption test on 29 November 2026. Independent-profile/second-PC recovery remains pending by owner choice; same-PC verification does not certify recovery after loss of this profile. Example, run interactively with a location chosen by the owner:
+
+```powershell
+$thumb = (Get-Content 'D:\Backups\MyShoppingList\recipient-thumbprint.txt' -Raw).Trim()
+$recoveryPassword = Read-Host 'Recovery PFX password (keep separately)' -AsSecureString
+Export-PfxCertificate -Cert "Cert:\CurrentUser\My\$thumb" -FilePath '<separate protected recovery location>\MyShoppingList-backup-recovery.pfx' -Password $recoveryPassword -CryptoAlgorithmOption AES256_SHA256 -NoClobber
+```
+
+For recovery, import the PFX into the recovery Windows user's certificate store when necessary. Preserve its thumbprint reference and the encrypted package. `-Decrypt` verifies all checksums before writing a protected `.tar` alongside the package and refuses to overwrite an existing archive:
+
+```powershell
+& 'D:\Backups\MyShoppingList\pull_production_backups.ps1' -Decrypt 'D:\Backups\MyShoppingList\<UTC-stamp>.p7m'
+```
+
+Inspect the four archive members; extract only into a protected, empty recovery directory. The recovered `manifest.json` defines SHA-256 for `database.dump`, `keys-config.tgz` and `tables.jsonl`. Transfer the recovered set over trusted SSH into root-only `/var/backups/myshoppinglist/sets/<UTC-stamp>/` on a recovery host, without overwriting live data. Run `restore-rehearsal.sh .../database.dump` to verify checksums, restore into an owned disposable database, and compare every restored public-table fingerprint. It removes only that disposable database. Rehearse restoration of the protected key ring plus encryption PFX/password together; archive-list/checksum success alone does not prove decryption or application readiness. Actual application/database replacement requires explicit approval, source/target integrity checks and account/list acceptance. Repeat recovery rehearsals after key/schema changes and periodically during maintenance. Do not run the application test suite against the restored production data.
+
+The source database remains authoritative until approved cutover; afterward the VPS is authoritative. Do not resume old local writers after production writes without reconciliation. Keep original account IDs/password hashes and all relational history. The legacy trial account stays preserved and unauthenticated. Review effective local Data Protection configuration at the final snapshot: default-directory DPAPI files alone do not establish which keys the running app uses. Local AI configuration uses ephemeral credentials, so no persistent signing/encryption certificate can simply be copied. AI/email/recovery remain disabled for initial core launch, original keys/data remain retained, and fresh production authentication is required. Never revoke grants or delete protected data implicitly.
+
+Recommend **UptimeRobot Free**, documented as 50 monitors at five-minute intervals and available for commercial use: [free-plan details](https://help.uptimerobot.com/en/articles/11604710-who-should-use-uptimerobot-s-free-plan). After cutover, configure public checks for `https://myshoppinglist.win/`, `https://api.myshoppinglist.win/health/live` and `https://api.myshoppinglist.win/health/ready`, with alerts to `dev@myshoppinglist.win`. Readiness should contain the expected `ready` status, not merely a cached 200. Exclude API/private routes from cache rules. Do not expose PostgreSQL or add authenticated private pages to a third-party monitor. The provider sends its own external notifications; it does not use the VPS's Brevo sender. Its current [SSL help](https://help.uptimerobot.com/en/articles/11358746-monitor-ssl-certificate-expiration-errors-with-uptimerobot) reserves certificate monitoring for paid plans, so origin/public expiry checks remain on the VPS. No third-party account, paid plan or monitor has been activated by this work. Email DNS records were unchanged. The explicitly approved dev forwarding route was added to the existing verified destination; support/admin routes and the disabled catch-all were preserved.
 
 ## Evidence and remaining acceptance
 
@@ -181,7 +212,7 @@ The protected local backup restored successfully on disposable PostgreSQL 18.6: 
 
 Frontend package inspection: no private environment/API configuration or archive links. Its Windows-built package is a test artifact, not the production Linux release. Cloudflare networks matched official published IPv4/IPv6 lists exactly. Syntax/static checks do not certify privileged script behavior on the VPS.
 
-Completed since initial preparation: workflows published to main, successful GitHub security/test/production Linux builds for both components, and immutable artifact/identity checks as recorded above. Still required: key-portability/configuration decisions; off-server recovery and external monitoring; a fresh frozen-source snapshot and separately approved transfer/import with VPS grants/integrity checks; separately approved manual deployment/initial cutover; existing-account deployed acceptance and a verified rollback baseline/rehearsal. No production data import, initial cutover or paid activation is authorized by preparation or this documentation update.
+Completed since initial preparation: workflows published to main, successful GitHub security/test/production Linux builds for both components, and immutable artifact/identity checks as recorded above. Still required: final key/configuration review, owner recovery-PFX export and independent-profile recovery verification; optional external uptime account/setup; a fresh frozen-source snapshot and separately approved transfer/import with VPS grants/integrity checks; separately approved manual deployment/initial cutover; existing-account deployed acceptance and a verified rollback baseline/rehearsal. No production data import, initial cutover or paid activation is authorized by preparation or this documentation update.
 
 ## Infrastructure preparation status — 29 November 2026
 
@@ -195,3 +226,68 @@ Completed since initial preparation: workflows published to main, successful Git
 - `/etc/myshoppinglist/deployment-enabled` remains absent. PostgreSQL still contains only postgres/template databases. No data was copied/imported to the VPS, no migration was run, no application service was enabled/started, and no GitHub deployment was dispatched.
 - GitHub direct pushes remain allowed; no branch protection, required PR, environment reviewer or second-reviewer requirement was installed. Published workflows have completed build-only automation; no deployment is triggered by a push.
 - A subsequent read-only readiness review confirmed the activation sentinel absent, both application services and both timers disabled/inactive, no listeners on 3001/5001, no application database or release links, and PostgreSQL localhost-only. Active and staged Nginx syntax checks passed; the certificate still covers apex/www/api. This verifies preparation state, not a production application deployment.
+
+## Host backup/monitoring preparation acceptance — 29 November 2026
+
+- Installed the approved host scripts/units, private Brevo monitor configuration, recipient public certificate and restricted `msl-backup-pull` identity. Previous host configuration is protected at `/var/backups/myshoppinglist-setup/host-operations-20261129T102807Z/before-host-operations.tgz`. No original personal/deployment key or application data was replaced.
+- Email receipt is confirmed by the owner. The original message hard-bounced because dev had no Cloudflare forwarding route; Brevo then blocked that recipient. With explicit approval, only the dev route to the existing verified destination was added and only dev was unblocked. The fresh confirmation subject `MyShoppingList delivery confirmation - 2026-11-29 10:54 UTC` was marked Delivered at 21:24 Adelaide time and confirmed received. No SMTP credential or unrelated email route/DNS change was made.
+- Final Linux preparation suite: **38 passed, 0 failures/skips**. Windows: **32 passed, 6 platform-specific skips** (all six exercised on Linux); existing Python operations suite: **11 passed**. Tests exercise real retention references, corruption refusal, command/path restrictions, notification deduplication/ordering/retries, TLS refusal, memory/freshness logic and CMS encryption/decryption. Live SSH negative checks deny shell commands, traversal/injection and forwarding. The Windows client reached the empty catalog successfully.
+- A uniquely named synthetic PostgreSQL source was backed up using the exported-snapshot implementation, restored to a second disposable database, and matched every table fingerprint; a subsequent insert verified sequence restoration. The first rehearsal exposed incorrect fingerprint SQL; it was corrected and fresh rehearsals passed. All owned rehearsal databases were removed. No source/customer database or production data was used.
+- Streaming Linux CMS encryption to the Windows recipient passed decryption and all manifest hashes under Windows PowerShell 5.1. A fake-SSH interrupted download was rejected, its partial file removed, and no backup published. Corrupted ciphertext was also rejected without producing a recovery archive. A regression verifies the backup lock is released before network streaming, so Windows availability cannot hold up the scheduled backup. The actual optional Windows task completed against the empty production catalog with result 0. Only synthetic fixtures were downloaded for acceptance. The Windows task is optional and independent of all production operations. The owner has exported a password-protected PFX to a separate external drive and reported no errors in PFX-only in-memory decryption. Independent-profile/second-PC recovery remains pending by owner choice. Keep the password separately from the drive; never upload the private PFX to the VPS, GitHub or chat.
+- Application services and VPS backup/monitor timers remain disabled/inactive; activation is locked and the application database is absent. No local write freeze, final database migration/import, production release or routing activation occurred. Coordinate the write-freeze window and obtain explicit approval for final database work and production activation after preparation review.
+
+
+## Final readiness review and owner steps — 29 November 2026
+
+Preparation and successful CI authorize no local write freeze, production transfer/import, migration, service/routing activation, deployment dispatch or timer activation. Explicit cutover approval is still required.
+
+### Selected releases and manual deployment gate
+
+The exact initial application candidates are the two builds in the verified CI table. Backend archive digest: `sha256:15ec505dd1d2caa65edacf019946687ec2e2221f1570cf297d8161b660c15929`; frontend: `sha256:2970455d3fad9744ab6e474a5d07d34f3807b5915dd1d556bc552c2a907b472c`. Public GitHub metadata verifies successful completed main-push builds, attempt 1, correct repository/workflow and unexpired artifacts. It does not establish that artifact bytes have already been downloaded and independently hashed. The deploy workflow checks bytes, metadata and package checksums before activation; recheck availability/expiry before dispatch.
+
+This preparation commit changes no application C# or frontend source. Its CI run validates the host operations but does not automatically replace the selected application candidates. If selecting its newer backend artifact, record the exact successful run/SHA/artifact/digest and review the difference before approval. Do not substitute latest silently or build from unrelated uncommitted application edits.
+
+Both deploy.yml files have only workflow_dispatch triggers. Their push build workflows contain no deployment key or SSH deployment command. Multiple pushes publish no production release. A trusted repository writer must explicitly run Deploy tested build for each component with its successful build run ID. No mandatory PR, second reviewer or automatic deployment after a main/master push is configured. This Actions approval mechanism does not stop a trusted writer from editing workflows. The absent server activation sentinel adds the initial-cutover lock.
+
+### Cloudflare cache review and approved safeguards
+
+Read-only dashboard review found **0 Cache Rules, 0 Cache Response Rules and 0 legacy Page Rules**, Standard caching, Browser Cache TTL **4 hours**, Always Online **off**, and no connected Worker on the overview. The initial review was read-only; the two safeguards below were subsequently applied with explicit owner approval. The staged API Nginx config disables proxy caching and adds no-store on every response. Website gateway/private API responses use no-store; the website proxy preserves application cache headers.
+
+With explicit approval, Browser Cache TTL was changed to **Respect Existing Headers** and an active **Bypass cache** rule was added for every API-host request and all website/www requests except public `/_next/static/` build assets. Persisted dashboard values were rechecked. Rule name: `MyShoppingList private and API cache bypass`; ID `0cdda2afa0b4483fbb7b8c46a5e02aad`. This conservative rule protects authentication, private SSR/account/admin content, private images, errors, OAuth/protocol endpoints and API/health responses without maintaining an incomplete path list. Do not add Cache Everything or ignored-origin Edge TTL rules overriding the bypass. Re-review future rules, Workers and response-header overrides. No DNS, email or bot/security setting was changed by these cache safeguards. To reverse only these cache changes, disable the named rule and restore the previous four-hour Browser Cache TTL after approval; no application release or database restore is involved.
+
+Cloudflare documents its [default cache behavior](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/) and [browser TTL behavior](https://developers.cloudflare.com/cache/how-to/edge-browser-cache-ttl/). After approved activation, repeat anonymous and two-account GETs: no private response may be HIT/STALE/UPDATING or have reusable Age; retain no-store and Set-Cookie. Include login/logout, errors, private attachments and repeated readiness calls. Static-site/configuration checks cannot certify authenticated application isolation.
+
+A live check found Cloudflare returns 403 to Python's default agent, while the same VPS request identified as MyShoppingList-HealthMonitor/1.0 returns 200/HTML. The approved correction sends that explicit agent and retains status/body/redirect/TLS checks, with a request-header regression assertion. The previous installed monitor is backed up at `/var/backups/myshoppinglist-setup/monitor-agent-20261129T111705Z/monitor.py`; the corrected script passed live website and origin/public certificate checks. The final Linux suite passed 38/38, Windows 32/38 with six Linux-only skips, and operations 11/11. Services/timers remain disabled/inactive. No bot/security protection was relaxed. Verify UptimeRobot from its own provider locations; one accepted agent does not establish every monitor can reach the site.
+
+### Recovery PFX and administrator readiness
+
+1. Owner exported the recovery PFX to an approved separate external drive using a hidden SecureString password prompt, AES256_SHA256 and NoClobber. Keep its password separately in secure storage. An exFAT drive does not enforce NTFS account permissions; password protection and secure physical storage matter. Safely eject/disconnect the drive after testing.
+2. Owner reported no error in a fresh PowerShell process loading only that PFX with EphemeralKeySet, checking the expected public thumbprint and decrypting a synthetic RSA challenge with the PFX private key. The working certificate was not removed/replaced; the password was never given to the agent or stored in script/command arguments.
+3. **Pending by owner choice:** another PC/profile without the original private key must decrypt a synthetic CMS package and verify every manifest hash. Do not test by deleting the working key. Same-PC RSA and earlier CMS round trips do not certify disaster recovery after Windows profile/machine loss. Keep this limitation visible in the final cutover approval.
+4. Owner supplied the existing registered administrator sign-in email privately. Verify the exact active non-trial account ID against frozen source and restored target; preserve hashes/state and restrict the private allowlist to approved IDs. No password/reset/replacement user is needed. Configure Admin__AccountIds__0 only after separately approved restore/verification. Never publish customer email/ID/hash inventories here.
+5. Preserve all source data, grants and keys/configuration. Production-domain login is fresh; localhost cookies do not move. AI, social, application email/recovery, billing and other optional integrations remain disabled. Recheck outbox/key compatibility at final snapshot; do not revoke incompatible credentials silently.
+
+### UptimeRobot Free guided setup
+
+Use the [Free plan](https://help.uptimerobot.com/en/articles/11604710-who-should-use-uptimerobot-s-free-plan), currently 50 monitors at five-minute intervals with HTTP/keyword checks and no credit card. Owner creates/signs into the account, accepts terms personally and verifies the email. Select dev@myshoppinglist.win for alerts and verify a provider test reaches the forwarded inbox. Do not share account passwords or enter a payment method/paid trial.
+
+Create these monitors paused until approved cutover, or defer saving if the UI cannot create paused monitors:
+
+| Monitor | Target | Expected success |
+| --- | --- | --- |
+| Website, HTTPS GET | https://myshoppinglist.win/ | 200; verify real application content after activation |
+| API live, HTTPS GET | https://api.myshoppinglist.win/health/live | API HTTP 200 |
+| API ready, keyword GET | https://api.myshoppinglist.win/health/ready | HTTP 200 and expected ready status; alert when keyword absent |
+
+Use five-minute checks, certificate verification on and the verified dev email contact. Never enter credentials, customer URLs, cookies, API tokens or PostgreSQL endpoints. Validate actual content rather than a cached/challenge page. Confirm a provider test alert/recovery without stopping production. Free certificate-expiry monitoring is not assumed; it remains on the VPS. External setup enables no VPS timers. Account/monitor creation and provider alert acceptance remain unverified until performed with the owner.
+
+### Final cutover and rollback approval packet
+
+Present exact build IDs/SHAs, administrator verification, open recovery/monitoring limitations, maintenance time and brief expected outage before asking for write-freeze, final transfer/import and activation approval. Preparation/CI approves none of these.
+
+Follow the ordered procedure above: freeze all local writers; capture/retain a fresh full relational dump and keys; verify transfer, restored fingerprints, credentials, sequences/history and grants; rehearse restoration; review any new migration separately; back up routing/certificate/config; activate backend then frontend from exact approved artifacts; complete registered-account/ownership acceptance; establish the initial backup; only then enable approved timers and designate the VPS authoritative. Keep local writers frozen through handover and optional integrations disabled.
+
+On failed first launch, stop newly activated application services, remove the activation sentinel and leave timers disabled. Restore the backed-up prior website routing, syntax-check Nginx and reload; verify the static website. Preserve the imported database, all new acceptance/production writes, logs and key material. No previous application release exists yet. Never drop/reimport data or resume stale local writers automatically; reconcile newer writes before retry or returning authority to local. After a verified baseline exists, failed routine code deployment restores/restarts/verifies the previous compatible component. Schema/data never roll back automatically.
+
+
+Final read-only server review still found the activation sentinel absent, all application services and backup/monitor timers inactive, no application database, and successful active/staged Nginx syntax checks. PostgreSQL remains loopback-only. No write freeze, data transfer/import, deployment dispatch, application activation or timer enablement occurred.
