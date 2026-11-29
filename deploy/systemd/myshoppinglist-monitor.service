@@ -1,0 +1,11 @@
+[Unit]
+Description=MyShoppingList local service and resource checks
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/myshoppinglist/verify-deployment.sh frontend
+ExecStart=/usr/bin/bash -c 'test "$(df --output=pcent / | tail -1 | tr -dc 0-9)" -lt 85'
+ExecStart=/usr/bin/bash -c 'test -n "$(find /var/backups/myshoppinglist -maxdepth 1 -name "*.dump" -mmin -1560 -print -quit)"'
+TimeoutStartSec=3min
+UMask=0077

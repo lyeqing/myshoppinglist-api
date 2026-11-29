@@ -1,0 +1,2 @@
+msl-deploy-web ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/activate-release.sh frontend *
+msl-deploy-api ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/activate-release.sh backend *

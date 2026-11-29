@@ -1,0 +1,3 @@
+# Separate keys/accounts for each repository. Replace the public-key placeholder privately.
+# /home/msl-deploy-web/.ssh/authorized_keys or /home/msl-deploy-api/.ssh/authorized_keys
+restrict,command="/usr/local/libexec/myshoppinglist/receive-release.sh" ssh-ed25519 REPLACE_WITH_DEPLOYMENT_PUBLIC_KEY

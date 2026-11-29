@@ -1,0 +1,34 @@
+[Unit]
+Description=MyShoppingList Next.js SSR
+After=network.target myshoppinglist-backend.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=msl-web
+Group=msl-web
+WorkingDirectory=/srv/myshoppinglist/frontend/current
+EnvironmentFile=/etc/myshoppinglist/frontend.env
+ExecStart=/usr/bin/node /srv/myshoppinglist/frontend/current/server.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/myshoppinglist/frontend/current/.next/cache
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1G
+TasksMax=128
+SyslogIdentifier=myshoppinglist-frontend
+
+[Install]
+WantedBy=multi-user.target

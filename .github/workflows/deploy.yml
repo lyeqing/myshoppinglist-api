@@ -1,0 +1,119 @@
+name: Deploy tested build
+run-name: Deploy backend build ${{ inputs.build_run_id }} approved by @${{ github.actor }}
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Test and build run ID (see its summary). Run workflow approves this exact artifact.
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+  deployments: read
+# New requests replace the older queued request; never interrupt an active deployment.
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.build.outputs.sha }}
+      artifact_id: ${{ steps.build.outputs.artifact_id }}
+      archive_digest: ${{ steps.build.outputs.archive_digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: build
+        name: Validate selected build and display changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: python3 deploy/select-build.py backend
+  deploy:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      deployments: write
+    steps:
+      - name: Download and verify the immutable tested artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.select.outputs.artifact_id }}
+          ARCHIVE_DIGEST: ${{ needs.select.outputs.archive_digest }}
+          RELEASE_SHA: ${{ needs.select.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ && "$ARCHIVE_DIGEST" =~ ^[a-f0-9]{64}$ && "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > artifact.zip
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, zipfile
+          data = pathlib.Path('artifact.zip').read_bytes()
+          if hashlib.sha256(data).hexdigest() != os.environ['ARCHIVE_DIGEST']:
+              raise SystemExit('Artifact digest mismatch')
+          with zipfile.ZipFile('artifact.zip') as archive:
+              names = archive.namelist()
+              required = ['backend.tgz', 'backend.tgz.sha256', 'build.json']
+              if len(names) != len(set(names)) or any(name not in names for name in required):
+                  raise SystemExit('Invalid build artifact')
+              metadata = json.loads(archive.read('build.json'))
+              if metadata['revision'] != os.environ['RELEASE_SHA'] or metadata['component'] != 'backend':
+                  raise SystemExit('Build metadata mismatch')
+              for name in required:
+                  info = archive.getinfo(name)
+                  if info.file_size > 268435456: raise SystemExit('Artifact member exceeds size limit')
+                  pathlib.Path(name).write_bytes(archive.read(name))
+          PY
+          sha256sum --check backend.tgz.sha256
+      - id: record
+        name: Record selected commit in release history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.select.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          payload = {'ref':os.environ['RELEASE_SHA'],'environment':'production','auto_merge':False,'required_contexts':[], 'description':'Manually approved backend build; no schema changes'}
+          result = json.loads(subprocess.check_output(['gh','api','--method','POST',f"repos/{os.environ['GITHUB_REPOSITORY']}/deployments",'--input','-'],input=json.dumps(payload),text=True))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write(f"deployment_id={result['id']}\n")
+          PY
+      - name: Deploy approved artifact
+        env:
+          RELEASE_SHA: ${{ needs.select.outputs.sha }}
+          DEPLOY_KEY: ${{ secrets.PRODUCTION_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PRODUCTION_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f "$key" "$hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$hosts"
+          [[ -s "$key" && -s "$hosts" ]]
+          digest=$(sha256sum backend.tgz | cut -d ' ' -f1)
+          ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$hosts" -o ConnectTimeout=15 -i "$key" \
+            msl-deploy-api@139.99.238.160 "deploy $RELEASE_SHA $digest" < backend.tgz
+      - name: Record deployment outcome
+        if: always() && steps.record.outputs.deployment_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYMENT_ID: ${{ steps.record.outputs.deployment_id }}
+          OUTCOME: ${{ job.status }}
+          RELEASE_SHA: ${{ needs.select.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import json,os,subprocess
+          state='success' if os.environ['OUTCOME']=='success' else 'failure'
+          repo=os.environ['GITHUB_REPOSITORY']
+          url=f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          payload={'state':state,'log_url':url,'auto_inactive':True,'description':'Verified release' if state=='success' else 'Deployment failed; inspect server rollback result'}
+          subprocess.run(['gh','api','--method','POST',f"repos/{repo}/deployments/{os.environ['DEPLOYMENT_ID']}/statuses",'--input','-'],input=json.dumps(payload),text=True,check=True,stdout=subprocess.DEVNULL)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write(f"## Deployment {state}\n\nSelected commit: {os.environ['RELEASE_SHA']}\n\n[Server deployment log]({url})\n")
+          PY

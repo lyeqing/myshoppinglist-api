@@ -235,6 +235,8 @@ try
     builder.Services.AddOpenApi();
     builder.Services.ConfigureHttpJsonOptions(options =>
         options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+    builder.Services.AddOptions<ReverseProxyOptions>().BindConfiguration("ReverseProxy")
+        .Validate(o => o.Valid(), "Configure explicit proxy hosts and a 64-character hexadecimal ingress secret.").ValidateOnStart();
     var developmentLoopbackProxy = builder.Environment.IsDevelopment()
         && builder.Configuration.GetValue<bool>("AiIntegration:Enabled")
         && builder.Configuration.GetValue<bool>("AiIntegration:DevelopmentLoopbackProxy");
@@ -250,6 +252,7 @@ try
             options.AllowedHosts.Add(new Uri(builder.Configuration["AiIntegration:Issuer"]!).Host);
         });
     var app = builder.Build();
+    app.UseMiddleware<TrustedIngressMiddleware>();
     if (developmentLoopbackProxy) app.UseForwardedHeaders();
     app.UseSocialAuthenticationOrigin();
     app.UseRouting();

@@ -1,5 +1,7 @@
 # Operations, private support and local monitoring
 
+For OVH directory/account layout, restricted CI/CD, backups, data-preserving cutover and rollback, use [production deployment](PRODUCTION_DEPLOYMENT.md). It records preparation evidence and remaining production approval gates.
+
 This is a local implementation and deployment runbook, not a production activation. `Operations:Enabled` defaults to false. The existing administrator policy and account audit service remain the authorization boundary. AI/MCP has no administrator tool or access to these routes.
 
 ## Enable only in an explicitly selected environment

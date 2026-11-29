@@ -1,0 +1,36 @@
+[Unit]
+Description=MyShoppingList API
+After=network.target postgresql.service
+Requires=postgresql.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=msl-api
+Group=msl-api
+WorkingDirectory=/srv/myshoppinglist/backend/current
+EnvironmentFile=/etc/myshoppinglist/backend.env
+ExecStart=/usr/bin/dotnet /srv/myshoppinglist/backend/current/myshoppinglist-api.dll
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+KillSignal=SIGTERM
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/myshoppinglist/keys /var/log/myshoppinglist/backend
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=2G
+TasksMax=256
+SyslogIdentifier=myshoppinglist-backend
+
+[Install]
+WantedBy=multi-user.target
