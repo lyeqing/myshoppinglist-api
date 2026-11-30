@@ -246,6 +246,18 @@ class NotificationTests(unittest.TestCase):
             self.assertIn('preparation test', message.get_content())
 
 class MonitorTests(unittest.TestCase):
+    def test_database_probe_drops_identity_without_sudo_and_checks_query_result(self):
+        m = module('monitor')
+        def probe(args):
+            if args[0] == 'systemctl':
+                return subprocess.CompletedProcess(args, 1 if args[1] == 'is-failed' else 0, '', '')
+            self.assertEqual(args[:5], ['runuser', '-u', 'postgres', '--', 'psql'])
+            self.assertEqual(args[-1], 'BEGIN READ ONLY; SELECT 1; ROLLBACK;')
+            return subprocess.CompletedProcess(args, result[0], result[1], '')
+        with patch.object(m, 'command', side_effect=probe), patch.object(m, 'https', return_value=True), patch.object(m, 'certificates_ok', return_value=True), patch.object(m, 'backup_ok', return_value=True), patch.object(m.Path, 'read_text', return_value='MemTotal: 1000 kB\nMemAvailable: 500 kB'):
+            for result, healthy in [((0, '1\n'), True), ((1, ''), False), ((0, ''), False)]:
+                self.assertEqual(m.collect()['database'], healthy)
+
     def test_memory_uses_available_not_free(self):
         m = module('monitor')
         self.assertTrue(m.memory_ok('MemTotal: 1000 kB\nMemAvailable: 100 kB\nMemFree: 1 kB'))

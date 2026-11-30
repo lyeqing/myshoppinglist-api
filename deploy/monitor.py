@@ -77,7 +77,8 @@ def certificates_ok():
 def collect():
     usage = shutil.disk_usage('/')
     services = command(['systemctl', 'is-active', 'myshoppinglist-frontend.service', 'myshoppinglist-backend.service', 'postgresql.service', 'nginx.service'])
-    database = command(['sudo', '-n', '-u', 'postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d', 'MyShoppingList', '-c', 'BEGIN READ ONLY; SELECT 1; ROLLBACK;'])
+    # The root service retains NoNewPrivileges; sudo refuses that environment.
+    database = command(['runuser', '-u', 'postgres', '--', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-d', 'MyShoppingList', '-c', 'BEGIN READ ONLY; SELECT 1; ROLLBACK;'])
     failed_backup = command(['systemctl', 'is-failed', 'myshoppinglist-backup.service']).returncode == 0
     return {'website': https('https://myshoppinglist.win/'),
             'api': https('https://api.myshoppinglist.win/health/ready', 'ready'),
