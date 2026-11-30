@@ -13,6 +13,9 @@ for name in msl-deploy-web msl-deploy-api; do
   chmod 0755 "/home/$name"
   install -d -m 0755 -o root -g root "/home/$name/.ssh"
 done
+# install applies -m only to named directories; implicit parents inherit umask 077.
+# Runtime accounts must traverse every parent of their root-owned release tree.
+install -d -m 0755 /srv/myshoppinglist /srv/myshoppinglist/frontend /srv/myshoppinglist/backend
 install -d -m 0755 /usr/local/libexec/myshoppinglist /srv/myshoppinglist/{frontend,backend}/releases
 install -d -m 0711 /etc/myshoppinglist
 install -d -m 0700 /var/backups/myshoppinglist

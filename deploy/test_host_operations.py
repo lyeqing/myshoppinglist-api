@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -41,6 +42,20 @@ def fixture(root, stamp='20261129T120000Z'):
         (p / name).write_bytes(data)
     (p / 'manifest.json').write_text(json.dumps({'version': 1, 'stamp': stamp, 'files': {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}}))
     return p
+
+class BootstrapPermissionTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'Bootstrap install/umask permission semantics run on Linux.')
+    def test_runtime_can_traverse_release_parents_with_restrictive_umask(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'myshoppinglist'
+            commands = [line for line in (ROOT / 'bootstrap.sh').read_text().splitlines()
+                        if line.startswith('install -d ') and '/srv/myshoppinglist' in line]
+            self.assertTrue(commands, 'Exercise the actual bootstrap directory creation commands.')
+            script = '\n'.join(commands).replace('/usr/local/libexec/myshoppinglist', shlex.quote(str(Path(temp) / 'libexec'))).replace('/srv/myshoppinglist', shlex.quote(str(root)))
+            subprocess.run(['bash', '-c', 'umask 077\n' + script], check=True, capture_output=True)
+            for directory in (root, root / 'frontend', root / 'backend', root / 'frontend/releases', root / 'backend/releases'):
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755, str(directory))
 
 class IntegrityTests(unittest.TestCase):
     def setUp(self):
