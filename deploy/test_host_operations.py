@@ -57,6 +57,57 @@ class BootstrapPermissionTests(unittest.TestCase):
                 self.assertTrue(directory.is_dir())
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o755, str(directory))
 
+@unittest.skipIf(os.name == 'nt', 'Real Bash readiness verifier runs on Linux.')
+class DeploymentReadinessTests(unittest.TestCase):
+    def invoke(self, component='frontend', never_ready=False):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); commands = root / 'bin'; commands.mkdir()
+            settings = root / 'backend.env'
+            settings.write_text('ReverseProxy__IngressSecret=' + 'a' * 64 + '\n')
+            verifier = root / 'verify.sh'
+            # All privileged/network commands are fixtures; CI need not run as root.
+            source = (ROOT / 'verify-deployment.sh').read_text().replace('$EUID == 0 && ', '', 1)
+            verifier.write_text(source.replace('/etc/myshoppinglist/backend.env', shlex.quote(str(settings))))
+            (commands / 'systemctl').write_text('#!/bin/sh\nif [ "$MSL_TEST_COMPONENT" = backend ] && [ "$3" = myshoppinglist-frontend ]; then exit 3; fi\nexit 0\n')
+            (commands / 'sleep').write_text('#!/bin/sh\nexit 0\n')
+            (commands / 'curl').write_text('''#!/usr/bin/python3
+import os,pathlib,sys
+url=sys.argv[-1]
+if url.endswith('/health/ready'): print('{"status":"ready"}')
+elif url.endswith('/health/live'): print('{"status":"up"}')
+elif url.endswith('/api/auth/me'): print('401')
+elif url=='https://myshoppinglist.win/':
+    state=pathlib.Path(os.environ['MSL_TEST_COUNTER'])
+    count=int(state.read_text())+1 if state.exists() else 1
+    state.write_text(str(count))
+    if os.environ['MSL_TEST_NEVER_READY']=='1' or count<=3: sys.exit(22)
+    print('<!doctype html><html><body>Ready fixture</body></html>')
+else: sys.exit(1)
+''')
+            for path in commands.iterdir(): path.chmod(0o755)
+            counter = root / 'counter'
+            env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ['PATH'],
+                       MSL_TEST_COUNTER=str(counter), MSL_TEST_NEVER_READY='1' if never_ready else '0', MSL_TEST_COMPONENT=component)
+            result = subprocess.run(['bash', str(verifier), component], env=env, capture_output=True, text=True, timeout=20)
+            return result, int(counter.read_text()) if counter.exists() else 0
+
+    def test_waits_for_frontend_html_and_gateway_after_backend_is_ready(self):
+        result, probes = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(probes, 4)
+        self.assertIn('Service, schema and HTTPS checks passed.', result.stdout)
+
+    def test_never_ready_frontend_fails_after_bounded_startup_attempts(self):
+        result, probes = self.invoke(never_ready=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(probes, 30)
+        self.assertNotIn('Service, schema and HTTPS checks passed.', result.stdout)
+
+    def test_initial_backend_does_not_require_inactive_frontend(self):
+        result, probes = self.invoke(component='backend')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probes, 0)
+
 class IntegrityTests(unittest.TestCase):
     def setUp(self):
         self.export = export_module()
