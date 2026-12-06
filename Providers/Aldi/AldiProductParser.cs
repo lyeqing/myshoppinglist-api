@@ -10,6 +10,19 @@ namespace myshoppinglist_api.Providers.Aldi;
 // Validates evidence from an explicitly opened product tab; never fetches ALDI pages.
 public sealed class AldiProductParser
 {
+    public async Task<ProviderResult<ExtractedShopProduct>> ParsePageAsync(myshoppinglist_api.Providers.Http.RetailerPage page, CancellationToken ct)
+    {
+        using var doc = await new AngleSharp.Html.Parser.HtmlParser().ParseDocumentAsync(page.Html, ct);
+        var scripts = doc.QuerySelectorAll("script[type='application/ld+json']").Select(s => s.TextContent).Take(21).ToArray();
+        var result = Parse(page.Url, new(null, scripts), page.CheckedDate);
+        if (result is not ProviderResult<ExtractedShopProduct>.Success ok) return result;
+        return new ProviderResult<ExtractedShopProduct>.Success(ok.Value with
+        {
+            SourceType = SourceType.RetailerPage,
+            Offer = ok.Value.Offer is ProviderResult<ShopProductOffer>.Success price
+                ? new ProviderResult<ShopProductOffer>.Success(price.Value with { SourceType = SourceType.RetailerPage }) : ok.Value.Offer
+        });
+    }
     private static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(200);
     public static string? ProductCode(Uri url)
     {

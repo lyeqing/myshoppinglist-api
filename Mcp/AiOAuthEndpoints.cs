@@ -66,7 +66,7 @@ public static class AiOAuthEndpoints
         var application = await applications.FindByClientIdAsync(request.ClientId!, ct);
         return Results.Ok(new { accountId = Account(c.User).ToString(CultureInfo.InvariantCulture),
             clientName = await applications.GetDisplayNameAsync(application!, ct),
-            scopes = request.GetScopes().Where(s => s != Scopes.OfflineAccess).ToArray(),
+            scopes = request.GetScopes().Where(s => settings.ScopesFor(request.ClientId).Contains(s, StringComparer.Ordinal)).ToArray(),
             offlineAccess = request.HasScope(Scopes.OfflineAccess) });
     }
 
@@ -74,6 +74,7 @@ public static class AiOAuthEndpoints
         settings.Clients.Any(c => c.ClientId == request.ClientId)
         && request.GetResources().SequenceEqual([settings.Resource], StringComparer.Ordinal)
         && request.GetScopes().Any(s => s != Scopes.OfflineAccess)
+        && request.GetScopes().Any(s => settings.ScopesFor(request.ClientId).Contains(s, StringComparer.Ordinal))
         && request.GetScopes().All(s => s == Scopes.OfflineAccess || settings.AllowedScopes.Contains(s, StringComparer.Ordinal));
 
     private static async Task<IResult> AuthorizeAsync(HttpContext c, AiConnectionService service,
@@ -87,10 +88,13 @@ public static class AiOAuthEndpoints
         if (form["expected_account_id"].Count != 1 || form["expected_account_id"] != Account(c.User).ToString(CultureInfo.InvariantCulture))
             return Results.Problem(statusCode: 409, title: "Your account changed. Review the connection again.");
         if (form["decision"] != "approve") return Deny(Errors.AccessDenied);
-        // Consent always covers the exact validated request. No hidden scope escalation or automatic re-consent.
+        // Consent can narrow the validated request to this client's configured
+        // permissions. Never silently grant anything outside that displayed set.
         var selected = form["approved_scopes"].ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (selected.Length == 0 || selected.Distinct(StringComparer.Ordinal).Count() != selected.Length
-            || selected.Any(s => !request.HasScope(s)) || selected.All(s => s == Scopes.OfflineAccess))
+            || selected.Any(s => !request.HasScope(s) || s != Scopes.OfflineAccess
+                && !settings.ScopesFor(request.ClientId).Contains(s, StringComparer.Ordinal))
+            || selected.All(s => s == Scopes.OfflineAccess))
             return Results.Problem(statusCode: 400, title: "Choose permissions from this connection request.");
         try { return Results.SignIn(await service.ApproveAsync(Account(c.User), request.ClientId!, selected, ct,
             long.Parse(c.User.FindFirstValue(SessionTokenAuthenticationHandler.SessionIdClaim)!, CultureInfo.InvariantCulture)), authenticationScheme: Server); }
@@ -105,6 +109,8 @@ public static class AiOAuthEndpoints
         if (result.Principal is not { } principal || !long.TryParse(principal.GetClaim(Claims.Subject), out var accountId)
             || !await db.UserAccounts.AnyAsync(a => a.Id == accountId && a.IsActive && !a.IsTrial, ct)) return Deny(Errors.InvalidGrant);
         if (request.GetResources().Any(r => r != settings.Resource)) return Deny(Errors.InvalidTarget);
+        if (principal.GetScopes().Any(s => s != Scopes.OfflineAccess
+            && !settings.ScopesFor(request.ClientId).Contains(s, StringComparer.Ordinal))) return Deny(Errors.InvalidGrant);
         if (request.IsRefreshTokenGrantType() && request.GetScopes().Length > 0)
         {
             if (request.GetScopes().Any(s => !principal.HasScope(s))) return Deny(Errors.InvalidScope);

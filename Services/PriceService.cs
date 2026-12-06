@@ -22,10 +22,24 @@ public sealed class PriceService(MyShoppingListDbContext db, IOptions<PriceOptio
         return SaveCoreAsync(accountId, mapping, offer, token, observation);
     }
 
+    public Task<PriceUpdateResult> SaveWebsiteVerifiedAsync(long accountId, ShopProduct mapping, ShopProductOffer offer,
+        Guid verificationId, CancellationToken token) => SaveCoreAsync(accountId, mapping, offer, token, null, verificationId);
+
     private async Task<PriceUpdateResult> SaveCoreAsync(long? accountId, ShopProduct mapping, ShopProductOffer offer,
-        CancellationToken token, long? observation)
+        CancellationToken token, long? observation, Guid? verificationId = null)
     {
         await ProductService.LockCatalogueAsync(db, token);
+        if (verificationId is { } verification)
+        {
+            var receipt = await db.WebsitePriceVerifications.AsNoTracking().SingleOrDefaultAsync(v => v.Id == verification
+                && v.UserAccountId == accountId && v.MappingId == mapping.Id && v.Status == "Saving", token);
+            if (receipt is null || receipt.PolicyVersion != RetailerPriceVerificationPolicy.Version
+                || receipt.Url != mapping.ProductUrl || receipt.ContributionObservationId is null
+                || receipt.EvidenceJson != System.Text.Json.JsonSerializer.Serialize(offer)
+                || !RetailerPriceVerificationPolicy.Eligible(offer) || offer.SourceType != SourceType.RetailerPage)
+                return Invalid("website_verification_required");
+            observation = receipt.ContributionObservationId;
+        }
         if (mapping.UserAccountId != accountId || !await db.ShopProducts.AsNoTracking().AnyAsync(p => p.Id == mapping.Id
             && p.UserAccountId == accountId && p.Product.UserAccountId == accountId
             && p.ProductId == mapping.ProductId && p.ShopId == mapping.ShopId && p.ProductUrl == mapping.ProductUrl, token))
@@ -36,12 +50,12 @@ public sealed class PriceService(MyShoppingListDbContext db, IOptions<PriceOptio
             if (!await db.UserAccounts.AnyAsync(a => a.Id == owner && a.IsActive && (!a.IsTrial || a.ExpiresDate > accountNow), token))
                 return Invalid("inactive_account");
             if (observation is null) return Invalid("personal_observation_required");
-            if (offer.SourceType != SourceType.BrowserExtension) return Invalid("personal_capture_required");
+            if (verificationId is null && offer.SourceType != SourceType.BrowserExtension) return Invalid("personal_capture_required");
         }
         if (observation is { } observed) {
             var provenance = await db.ContributionObservations.AsNoTracking().SingleOrDefaultAsync(o => o.Id == observed, token);
             if (provenance is null) return Invalid("invalid_observation");
-            if (accountId is not null && (provenance.UserAccountId != accountId || provenance.Source != "PersonalAdd"
+            if (accountId is not null && (provenance.UserAccountId != accountId || provenance.Source != (verificationId is null ? "PersonalAdd" : "WebsitePriceCheck")
                 || provenance.Url != mapping.ProductUrl || provenance.ImportJobId is { } job
                     && !await db.ProductImportJobs.AnyAsync(j => j.Id == job && j.UserAccountId == accountId, token)))
                 return Invalid("observation_owner_mismatch");

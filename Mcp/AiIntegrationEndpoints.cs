@@ -39,6 +39,8 @@ public static class AiIntegrationEndpoints
             var presenters = principal.GetPresenters();
             var db = context.RequestServices.GetRequiredService<MyShoppingListDbContext>();
             if (presenters.Length != 1 || !settings.Clients.Any(c => c.ClientId == presenters[0])
+                || principal.GetScopes().Any(s => s != OpenIddictConstants.Scopes.OfflineAccess
+                    && !settings.ScopesFor(presenters[0]).Contains(s, StringComparer.Ordinal))
                 || !await db.AiConnections.AnyAsync(c => c.AuthorizationId == authorization && c.UserAccountId == accountId
                     && c.ClientId == presenters[0] && c.RevokedDate == null, context.RequestAborted))
             {

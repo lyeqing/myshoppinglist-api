@@ -30,6 +30,8 @@ public sealed class AiConnectionService(MyShoppingListDbContext db, IOpenIddictA
                 Permissions.Endpoints.Revocation, Permissions.GrantTypes.AuthorizationCode, Permissions.GrantTypes.RefreshToken,
                 Permissions.ResponseTypes.Code]);
             descriptor.Requirements.Add(Requirements.Features.ProofKeyForCodeExchange);
+            // Discovery advertises server-wide capabilities. Allow requesting that
+            // union; preview and grant checks below constrain the actual consent.
             foreach (var scope in settings.AllowedScopes) descriptor.Permissions.Add(Permissions.Prefixes.Scope + scope);
             descriptor.Permissions.Add(Permissions.Prefixes.Resource + settings.Resource);
             var existing = await applications.FindByClientIdAsync(client.ClientId, ct);
@@ -42,7 +44,7 @@ public sealed class AiConnectionService(MyShoppingListDbContext db, IOpenIddictA
     {
         if (!settings.Clients.Any(c => c.ClientId == clientId) || scopes.Length == 0
             || scopes.Distinct(StringComparer.Ordinal).Count() != scopes.Length || scopes.All(s => s == Scopes.OfflineAccess)
-            || scopes.Any(s => s != Scopes.OfflineAccess && !settings.AllowedScopes.Contains(s, StringComparer.Ordinal)))
+            || scopes.Any(s => s != Scopes.OfflineAccess && !settings.ScopesFor(clientId).Contains(s, StringComparer.Ordinal)))
             throw new myshoppinglist_api.Services.UserImportException(400, "Invalid connection permissions.");
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var account = await db.UserAccounts.FromSqlInterpolated($"""SELECT * FROM "UserAccounts" WHERE "Id"={accountId} FOR UPDATE""").SingleOrDefaultAsync(ct);

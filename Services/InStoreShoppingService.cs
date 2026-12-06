@@ -110,6 +110,80 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
         return result;
     }
 
+    // Stricter evidence policy for AI reads; the website retains its existing policy.
+    public async Task<ShoppingListComparisonResult?> ReadComparisonAsync(long accountId, long listId,
+        string[]? retailerCodes, CancellationToken token)
+    {
+        string[] supported = ["coles", "woolworths", "aldi"];
+        var requested = retailerCodes ?? supported;
+        if (requested.Length is < 1 or > 3 || requested.Distinct(StringComparer.Ordinal).Count() != requested.Length
+            || requested.Any(code => !supported.Contains(code, StringComparer.Ordinal)))
+            throw new UserImportException(400, "Choose distinct supported retailer codes.");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
+        var list = await Accessible(accountId).Where(l => !l.UserAccount.IsTrial).SingleOrDefaultAsync(l => l.Id == listId, token);
+        if (list is null) return null;
+        var now = clock.GetUtcNow();
+        var items = await db.ShoppingListProducts.AsNoTracking().Include(i => i.Product)
+            .Where(i => i.ShoppingListId == listId && !i.IsHidden && !i.IsPurchased && !i.Product.IsDeleted
+                && (i.Product.UserAccountId == null || i.Product.UserAccountId == accountId))
+            .OrderBy(i => i.Id).ToArrayAsync(token);
+        var shops = await db.Shops.AsNoTracking().Where(s => requested.Contains(s.Code)).OrderBy(s => s.Code).ToArrayAsync(token);
+        var allowed = await ShoppingPreferencesService.AllowedShops(db, accountId).Select(s => s.Id).ToArrayAsync(token);
+        var mappings = await Mappings(items.Select(i => i.ProductId).Distinct().ToArray(), accountId)
+            .Where(m => m.UserAccountId == accountId && m.Product.UserAccountId == accountId && requested.Contains(m.Shop.Code))
+            .ToArrayAsync(token);
+        var mappingIds = mappings.Select(m => m.Id).ToArray();
+        var observations = await db.ShopProductPrices.AsNoTracking().Where(p => mappingIds.Contains(p.ShopProductId)
+            && p.UserAccountId == accountId && p.ShopLocationId == null).ToArrayAsync(token);
+        var observationIds = observations.Where(p => p.ContributionObservationId != null).Select(p => p.ContributionObservationId!.Value).ToArray();
+        var websiteObservations = await db.ContributionObservations.AsNoTracking().Where(o => observationIds.Contains(o.Id)
+            && o.UserAccountId == accountId && o.Source == "WebsitePriceCheck").Select(o => o.Id).ToArrayAsync(token);
+        var verifiedObservations = await db.WebsitePriceVerifications.AsNoTracking().Where(v => v.UserAccountId == accountId
+            && v.Status == "Saved" && v.PolicyVersion == RetailerPriceVerificationPolicy.Version && v.ContributionObservationId != null
+            && websiteObservations.Contains(v.ContributionObservationId.Value)).Select(v => v.ContributionObservationId!.Value).ToArrayAsync(token);
+        var groups = new[] { PriceScope.National, PriceScope.Online }.Select(scope =>
+        {
+            var retailers = shops.Where(s => allowed.Contains(s.Id)).Select(s => new InStoreRetailer(s.Id, s.Name)).ToArray();
+            var rows = items.Select(i => new InStoreItem(new(i.Id, listId,
+                new(i.Product.Id, i.Product.Name, i.Product.Brand, i.Product.Variant, i.Product.PackQuantity, i.Product.PackSize, i.Product.PackUnit, i.Product.ImageUrl),
+                i.Quantity, i.Notes, false, null, false, i.PreferredShopId, i.AddedDate, i.UpdatedDate),
+                retailers.Select(shop =>
+                {
+                    var keys = mappings.Where(m => m.ProductId == i.ProductId && m.ShopId == shop.Id).Select(m => m.Id).ToArray();
+                    var p = observations.Where(p => keys.Contains(p.ShopProductId) && p.PriceScope == scope)
+                        .OrderByDescending(p => p.CheckedDate).ThenByDescending(p => p.Id).FirstOrDefault();
+                    var eligible = p is not null && (p.SourceType is SourceType.BrowserExtension or SourceType.RetailerPage)
+                        && (p.ContributionObservationId is not { } evidence || !websiteObservations.Contains(evidence) || verifiedObservations.Contains(evidence))
+                        && p.CheckedDate <= now.UtcDateTime && !string.IsNullOrWhiteSpace(p.SourceUrl)
+                        && PriceStatus(p, now, freshness) == "Fresh";
+                    return new InStorePrice(shop.Id, shop.Name, eligible ? p!.Price : null,
+                        eligible ? "saved_observation" : "missing_or_ineligible", p?.CheckedDate,
+                        eligible ? SinglePriceMultibuy(p) : null);
+                }).ToArray())).ToArray();
+            var summary = Summarize(listId, list.Name, retailers, rows);
+            return new ShoppingListComparisonGroup(scope.ToString(), "AUD", summary.ComparableCount,
+                summary.ComparableCount > 0 ? summary.ComparableSplitSubtotal : null,
+                requested.Select(code =>
+                {
+                    var shop = shops.SingleOrDefault(s => s.Code == code);
+                    var basket = summary.Baskets.SingleOrDefault(b => b.ShopId == shop?.Id);
+                    var status = shop is null || !shop.IsActive ? "unavailable" : !allowed.Contains(shop.Id) ? "disabled_by_preferences"
+                        : basket!.PricedCount == items.Length ? "complete_saved_coverage" : "partial_saved_coverage";
+                    return new ShoppingListComparisonStore(shop?.Id.ToString(CultureInfo.InvariantCulture) ?? "", code,
+                        shop?.Name ?? code, status, basket?.PricedCount ?? 0, items.Length - (basket?.PricedCount ?? 0),
+                        basket is not null && (basket.PricedCount > 0 || items.Length == 0) ? basket.Subtotal : null,
+                        basket is not null && summary.ComparableCount > 0 ? basket.ComparableSubtotal : null);
+                }).ToArray());
+        }).ToArray();
+        await transaction.CommitAsync(token);
+        return new(1, listId.ToString(CultureInfo.InvariantCulture), "whole_active_list", items.Length, now.UtcDateTime, groups,
+            ["Saved observations are not live prices or guaranteed savings.",
+             "Totals exclude AI reports, shared evidence, stale or unknown-scope prices and branch-specific observations.",
+             "National and online scopes are separate. Missing prices are unknown, never zero.",
+             "Compare common-item totals only; partial subtotals cannot establish the cheapest complete basket.",
+             "Only exact products are compared. No substitutions, retailer browsing or refresh work is performed."]);
+    }
+
     public static string PriceStatus(ShopProductPrice? price, DateTimeOffset now, CatalogueFreshnessService freshness)
     {
         if (price is null) return "No price";

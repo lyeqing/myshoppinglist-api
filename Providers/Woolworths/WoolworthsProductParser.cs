@@ -42,7 +42,9 @@ public sealed class WoolworthsProductParser
         if (products.Count > 1) return Fail("ambiguous_product", "The page contains conflicting main-product records.");
         var ld = products.SingleOrDefault();
         JsonElement product = default;
-        if (document.QuerySelector("script#__NEXT_DATA__") is { } state)
+        var states = document.QuerySelectorAll("script#__NEXT_DATA__");
+        if (states.Length > 1) return Fail("ambiguous_product", "The page contains multiple product-state records.");
+        if (states.SingleOrDefault() is { } state)
         {
             try
             {
@@ -51,11 +53,14 @@ public sealed class WoolworthsProductParser
                 if (Get(props, "isRestrictedProduct").ValueKind == JsonValueKind.True)
                     return Fail("retailer_access_restricted", "This product is restricted.", ProviderFailureKind.AccessRestricted);
                 var candidate = Get(Get(props, "pdDetails"), "Product");
+                if (candidate.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null)
+                    && Text(candidate, "Stockcode") is null)
+                    return Fail("product_identity_conflict", "The product-state record has no product code.");
                 if (Text(candidate, "Stockcode") is { } actual && actual != code)
                     return Fail("product_identity_conflict", "The returned product does not match the requested product.");
                 if (Text(candidate, "Stockcode") == code) product = candidate.Clone();
             }
-            catch (JsonException) { }
+            catch (JsonException) { return Fail("invalid_product_state", "The retailer product data could not be read safely."); }
         }
         if (ld.ValueKind == JsonValueKind.Undefined && product.ValueKind == JsonValueKind.Undefined)
         {
@@ -73,10 +78,14 @@ public sealed class WoolworthsProductParser
             return Fail("product_identity_conflict", "The page contains conflicting barcodes.");
         var gtin = gtins.FirstOrDefault(ValidGtin);
         var brand = Text(Get(ld, "brand"), "name") ?? String(Get(ld, "brand")) ?? Text(product, "Brand");
+        if (brand is not null && Text(product, "Brand") is { } stateBrand
+            && !brand.Equals(stateBrand, StringComparison.OrdinalIgnoreCase))
+            return Fail("product_identity_conflict", "The page contains conflicting brands.");
         var description = Text(ld, "description") ?? Text(product, "RichDescription");
         int? quantity; decimal? size; string? unit;
         try { (quantity, size, unit) = Pack([name, Text(product, "DisplayName"), Text(product, "PackageSize")]); }
         catch (RegexMatchTimeoutException) { return Fail("invalid_pack_data", "The product pack data could not be read safely."); }
+        catch (InvalidDataException) { return Fail("product_identity_conflict", "The page contains conflicting package sizes or counts."); }
         var image = String(Get(ld, "image")) ?? Text(product, "LargeImageFile");
         var imageUri = Uri.TryCreate(image, UriKind.Absolute, out var parsed) && parsed.Scheme == "https" && parsed.UserInfo.Length == 0 ? parsed : null;
         cancellationToken.ThrowIfCancellationRequested();
@@ -198,6 +207,7 @@ public sealed class WoolworthsProductParser
                 sizes.Add((unit is "l" or "kg" ? value * 1000 : value, unit is "l" or "ml" ? "mL" : "g"));
             }
         }
+        if (quantities.Count > 1 || sizes.Count > 1) throw new InvalidDataException("Conflicting pack data.");
         var size = sizes.Count == 1 ? sizes.Single() : ((decimal Size, string Unit)?)null;
         return (quantities.Count == 1 ? quantities.Single() : null, size?.Size, size?.Unit);
     }

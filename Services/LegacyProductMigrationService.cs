@@ -13,7 +13,7 @@ namespace myshoppinglist_api.Services;
 // hash and a single, explicit schema. The caller must arrange backup/maintenance.
 public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, TimeProvider clock)
 {
-    private static readonly string[] ResearchTables = ["ResearchJobs", "ResearchCandidates", "ResearchIssues"];
+    private static readonly string[] PreservedEvidenceTables = ["ResearchJobs", "ResearchCandidates", "ResearchIssues", "WebsitePriceVerifications"];
     private static readonly string[] Tables = ["Products", "ShopProducts", "ShopProductPrices", "ShopProductPriceHistory",
         "ShoppingLists", "ShoppingListProducts", "UserProductPreferences", "UserProductActivities", "ProductImportJobs",
         "ProductImportRetailerResults", "ShoppingListItemSubstitutions", "PackDiscoveryJobs", "BrandDiscoveryJobs",
@@ -66,7 +66,7 @@ public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, Ti
         {
             // Bound lock acquisition rather than waiting indefinitely on a writer.
             await db.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '5s'", ct);
-            var lockSql = "LOCK TABLE " + string.Join(", ", Tables.Concat(ResearchTables.Where(present.Contains)).Select(Quote)) + " IN SHARE ROW EXCLUSIVE MODE";
+            var lockSql = "LOCK TABLE " + string.Join(", ", Tables.Concat(PreservedEvidenceTables.Where(present.Contains)).Select(Quote)) + " IN SHARE ROW EXCLUSIVE MODE";
             await db.Database.ExecuteSqlRawAsync(lockSql, ct);
             var state = await ReadAsync(ct);
             var plan = await PlanAsync(state, ct);
@@ -228,7 +228,7 @@ public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, Ti
         // lists, observations, shared suggestions and archived queue payloads.
         foreach (var table in new[] { "ShoppingLists", "UserAccounts", "Shops", "ContributionObservations",
             "ProductAlternativeRelationships", "ProductBrandSuggestions", "UserExtensionImportTasks", "ColesExtensionTasks" }
-            .Concat(ResearchTables.Where(present.Contains)))
+            .Concat(PreservedEvidenceTables.Where(present.Contains)))
         {
             hash.AppendData(Encoding.UTF8.GetBytes(table + "\n"));
             var sql = "SELECT to_jsonb(t)::text AS \"Value\" FROM " + Quote(table) + " t ORDER BY \"Value\"";
@@ -288,7 +288,25 @@ public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, Ti
             WHERE c.contype = 'f' AND n.nspname = current_schema() AND pn.nspname = n.nspname
                 AND p.relname IN ('Products', 'ShopProducts', 'ShoppingListProducts')
             """).ToListAsync(ct);
-        Check("unreviewed product-reference tables", referenceTables.Count(name => !Tables.Contains(name, StringComparer.Ordinal) && name != "ResearchCandidates"));
+        Check("unreviewed product-reference tables", referenceTables.Count(name => !Tables.Contains(name, StringComparer.Ordinal)
+            && name is not ("ResearchCandidates" or "WebsitePriceVerifications")));
+        if (s.Tables.Contains("WebsitePriceVerifications"))
+        {
+            Check("website price mapping ownership conflicts", await db.WebsitePriceVerifications.Where(v => v.MappingId != null)
+                .Join(db.ShopProducts, v => v.MappingId, m => (long?)m.Id, (v, m) => new { v.UserAccountId, MappingOwner = m.UserAccountId, m.ProductId })
+                .Join(db.Products, v => v.ProductId, p => p.Id, (v, p) => new { v.UserAccountId, v.MappingOwner, ProductOwner = p.UserAccountId })
+                .CountAsync(v => v.MappingOwner != v.UserAccountId || v.ProductOwner != v.UserAccountId, ct));
+            Check("website price provenance ownership conflicts", await db.WebsitePriceVerifications.Where(v => v.ContributionObservationId != null)
+                .Join(db.ContributionObservations, v => v.ContributionObservationId, o => (long?)o.Id,
+                    (v, o) => new { v.UserAccountId, Owner = o.UserAccountId, o.Source, v.Url, ObservationUrl = o.Url })
+                .CountAsync(v => v.Owner != v.UserAccountId || v.Source != "WebsitePriceCheck" || v.Url != v.ObservationUrl, ct));
+            var guard = await db.Database.SqlQueryRaw<int>("""
+                SELECT count(*)::int AS "Value" FROM pg_trigger t JOIN pg_class r ON r.oid=t.tgrelid
+                JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema()
+                AND r.relname='WebsitePriceVerifications' AND t.tgname='website_price_receipt_guard' AND NOT t.tgisinternal AND t.tgenabled='O'
+                """).SingleAsync(ct);
+            if (guard != 1) conflicts.Add("website price evidence guard unavailable");
+        }
         if (s.Tables.Contains("ResearchCandidates"))
         {
             // Research can point only to pre-existing private products; it is never
