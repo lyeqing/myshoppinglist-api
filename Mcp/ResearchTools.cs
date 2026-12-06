@@ -10,7 +10,7 @@ namespace myshoppinglist_api.Mcp;
 public sealed class ResearchReadTools(ResearchService research, ShoppingListService lists, CurrentListService current,
     ShoppingPreferencesService preferences, IHttpContextAccessor context)
 {
-    [McpServerTool(Name = "get_research_instructions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "get_research_instructions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(Dictionary<string, object>))]
     [Description("Call before grocery research and when the workflow version changes. Returns current evidence, matching, customer selection and safe save rules. Does not browse retailers or run research automatically.")]
     public object Instructions()
     {
@@ -18,7 +18,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
         return ResearchWorkflow.Instructions();
     }
 
-    [McpServerTool(Name = "get_shopping_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "get_shopping_context", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(Dictionary<string, object>))]
     [Description("Read your lists, explicit current selection, enabled retailer/location preferences and package/brand comparison settings before research. Preferences are not proof of retailer access, local prices or stock. Requires lists.read.")]
     public Task<object> Context(CancellationToken cancellationToken) => Safe<object>(async () =>
     {
@@ -37,7 +37,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
             capabilities = new { activeListLimit = management.Limit, extensionRequiredForResearch = false, verifiedAiPrices = false } };
     });
 
-    [McpServerTool(Name = "get_research_review", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [McpServerTool(Name = "get_research_review", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(Dictionary<string, object>))]
     [Description("Read a private research job and all accepted/rejected candidates and outstanding issues. Omit jobId to list your latest 50 jobs. Accepted AI reports remain unverified, excluded from basket totals. Requires research.read.")]
     public Task<object> Review(string? jobId = null, CancellationToken cancellationToken = default) => Safe<object>(async () =>
     {
@@ -60,6 +60,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
     internal static async Task<T> Safe<T>(Func<Task<T>> action)
     {
         try { return await action(); }
+        catch (ResearchValidationException e) { throw new McpInputException(e.Field, e.Message, e.AllowedValues); }
         catch (UserImportException e) { throw new McpException(e.Status switch { 401 => "account_unavailable", 403 => "account_not_supported", 404 => "not_found", 409 => "conflict", _ => "invalid_arguments" }); }
     }
 }
@@ -67,7 +68,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
 public sealed class ResearchWriteTools(ResearchService research, IHttpContextAccessor context)
 {
     [McpServerTool(Name = "submit_product_research", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Submit up to 20 structured product/price reports or retailer issues for your own account. Call get_research_instructions first. Requires research.write. Reuse the UUID requestId and identical payload on retries. Returns a job ID for review; never adds a list item or verifies an AI price.")]
+    [Description("Submit up to 20 structured product/price reports or retailer issues for your own account. Call get_research_instructions first. Requires research.write. Retry uncertain responses with the same UUID requestId and identical payload. Correct rejected fields using get_research_instructions and a new requestId; do not blindly repeat invalid_arguments. Returns a job ID for review; never adds a list item or verifies an AI price.")]
     public Task<McpMutationResult> Submit(ResearchSubmission submission, CancellationToken cancellationToken) =>
         ResearchReadTools.Safe(() => research.SubmitAsync(McpAccount.Require(context, AiScopes.ResearchWrite), submission, cancellationToken));
 

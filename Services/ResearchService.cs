@@ -18,8 +18,6 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
     ProductLibraryService library, McpMutationCoordinator commands, IOptions<ResearchOptions> options)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly string[] IssueCodes = ["retailer_inaccessible", "price_unavailable", "price_unverified",
-        "identity_ambiguous", "missing_unit_information", "promotion_incomplete", "customer_selection_required"];
 
     private async Task Account(long account, CancellationToken ct)
     {
@@ -45,7 +43,17 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                 || JsonSerializer.SerializeToUtf8Bytes(r, Json).Length > 10000)
             || request.Candidates.Select(r => r.Key).Distinct(StringComparer.Ordinal).Count() != request.Candidates.Length
             || JsonSerializer.SerializeToUtf8Bytes(request, Json).Length > 60000)
-            throw new UserImportException(400, "Use the current workflow version and at most 20 uniquely keyed candidates/issues within 60 KB.");
+            throw new ResearchValidationException("submission", "Use the current workflow version, a UUID requestId, a query of 1–500 characters and at most 20 uniquely keyed candidates and 20 issues within 60000 bytes.");
+        for (var index = 0; index < (request.Issues?.Length ?? 0); index++)
+        {
+            var issue = request.Issues![index];
+            if (issue is null || issue.Retailer is not ("coles" or "woolworths" or "aldi" or "iga" or "foodland"))
+                throw new ResearchValidationException($"issues[{index}].retailer", "Choose a supported retailer.", ["coles", "woolworths", "aldi", "iga", "foodland"]);
+            if (!ResearchWorkflow.IssueCodes.Contains(issue.Code))
+                throw new ResearchValidationException($"issues[{index}].code", "Choose a supported issue code. Correct the submission and use a new requestId.", ResearchWorkflow.IssueCodes.ToArray());
+            if (string.IsNullOrWhiteSpace(issue.Detail) || issue.Detail.Length > 1000)
+                throw new ResearchValidationException($"issues[{index}].detail", "Provide a factual explanation of 1–1000 characters.");
+        }
         return commands.ExecuteAsync(account, request.RequestId, "submit_product_research", request, async () =>
         {
             await Account(account, ct);
@@ -96,9 +104,6 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             }
             foreach (var issue in request.Issues ?? [])
             {
-                if (issue is null || issue.Retailer is not ("coles" or "woolworths" or "aldi" or "iga" or "foodland")
-                    || !IssueCodes.Contains(issue.Code) || string.IsNullOrWhiteSpace(issue.Detail) || issue.Detail.Length > 1000)
-                    throw new UserImportException(400, "Use a supported retailer, issue code and a short explanation.");
                 Issue(issue.Retailer, issue.Code, issue.Detail);
             }
             job.Status = accepted == 0 ? "Failed" : accepted < request.Candidates.Length || request.Issues?.Length > 0 ? "PartiallyCompleted" : "AwaitingSelection";
@@ -115,12 +120,18 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             ?? throw new UserImportException(404, "Research was not found.");
         var candidates = await db.ResearchCandidates.AsNoTracking().Where(c => c.ResearchJobId == id && c.UserAccountId == account).OrderBy(c => c.Key).ToArrayAsync(ct);
         var issues = await db.ResearchIssues.AsNoTracking().Where(i => i.ResearchJobId == id && i.UserAccountId == account).OrderBy(i => i.Retailer).ThenBy(i => i.Code).ToArrayAsync(ct);
+        var candidateIds = candidates.Select(c => c.Id).ToArray();
+        var checks = await db.WebsitePriceVerifications.AsNoTracking().Where(v => v.UserAccountId == account
+            && v.CandidateId != null && candidateIds.Contains(v.CandidateId.Value) && v.CompletedAt != null)
+            .OrderByDescending(v => v.CreatedAt).ToArrayAsync(ct);
         return new(job.Id, job.Query, job.WorkflowVersion, job.Status, job.CreatedAt, candidates.Select(c =>
         {
             var report = JsonSerializer.Deserialize<ResearchCandidateInput>(c.ReportJson, Json)!;
             var unit = c.Validation == "AcceptedUnverified" ? ResearchEvidenceValidator.UnitPrice(report) : (null, (string?)null);
             return new ResearchCandidateView(c.Id, report, c.Validation, JsonSerializer.Deserialize<string[]>(c.IssuesJson, Json)!,
-                "Unverified AI report", unit.Item1, unit.Item2, c.SelectedProductId);
+                "Unverified AI report", unit.Item1, unit.Item2, c.SelectedProductId,
+                checks.FirstOrDefault(v => v.CandidateId == c.Id) is { } check
+                    ? JsonSerializer.Deserialize<WebsitePriceVerificationResult>(check.ResultJson, Json) : null);
         }).ToArray(), issues.Select(i => new ResearchIssueView(i.Id, i.Retailer, i.Code, i.Detail, i.Status, i.Revision, i.Resolution, i.Target)).ToArray());
     }
 

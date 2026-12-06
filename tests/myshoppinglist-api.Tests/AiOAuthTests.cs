@@ -25,6 +25,90 @@ namespace myshoppinglist_api.Tests;
 [Collection("Import worker database")]
 public sealed class AiOAuthTests
 {
+    [Fact]
+    public void Client_limits_must_be_valid_subsets_and_unknown_clients_have_no_scopes()
+    {
+        var settings = new myshoppinglist_api.Configuration.AiIntegrationOptions {
+            Issuer = "https://localhost/", Resource = "https://localhost/mcp", FrontendOrigin = "https://frontend.example",
+            DevelopmentEphemeralKeys = true, Clients = [new() { ClientId = "limited", DisplayName = "Limited",
+                RedirectUris = ["https://client.example/callback"] }] };
+        Assert.Equal(settings.AllowedScopes, settings.ScopesFor("limited"));
+        Assert.Empty(settings.ScopesFor("unknown"));
+        foreach (var invalid in new string[][] { [], ["lists.read", "lists.read"], ["lists.write"] })
+        {
+            settings.Clients[0].AllowedScopes = invalid;
+            Assert.Throws<InvalidOperationException>(() => AiIntegrationSetup.Validate(settings, true));
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData("test-ai", false)]
+    [InlineData("test-writer", true)]
+    public async Task Client_caps_limit_displayed_consent_grants_refresh_and_live_mcp_access(string clientId, bool writer)
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new OAuthFactory(true, true, clientLimits: true);
+        using var browser = app.Client(true); using var remote = app.Client(false);
+        using var scope = app.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<AiConnectionService>();
+        var settings = scope.ServiceProvider.GetRequiredService<myshoppinglist_api.Configuration.AiIntegrationOptions>();
+        await service.EnsureClientsAsync(default);
+        (await browser.PostAsJsonAsync("/api/auth/register", new RegisterRequest(Guid.NewGuid() + "@example.test", "Client-cap-password9!", "Client caps"))).EnsureSuccessStatusCode();
+        var session = (await browser.GetFromJsonAsync<CurrentSessionResponse>("/api/auth/me"))!;
+        var verifier = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        var requested = "lists.read products.read lists.write research.read research.write offline_access";
+        var authorizationUrl = QueryHelpers.AddQueryString("/connect/authorize", new Dictionary<string, string?> {
+            ["client_id"] = clientId, ["redirect_uri"] = "https://client.example/callback", ["response_type"] = "code",
+            ["scope"] = requested, ["resource"] = "https://localhost/mcp", ["code_challenge_method"] = "S256",
+            ["code_challenge"] = WebEncoders.Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))) });
+        var start = await remote.GetAsync(authorizationUrl);
+        Assert.True(start.StatusCode == HttpStatusCode.Redirect, await start.Content.ReadAsStringAsync());
+        var consent = await remote.GetAsync(start.Headers.Location);
+        var requestUri = QueryHelpers.ParseQuery(consent.Headers.Location!.Query)["request_uri"].ToString();
+        var preview = await browser.PostAsync("/api/ai/oauth/preview", Form(("client_id", clientId), ("request_uri", requestUri)));
+        Assert.True(preview.IsSuccessStatusCode, await preview.Content.ReadAsStringAsync());
+        var description = await preview.Content.ReadFromJsonAsync<JsonElement>();
+        var displayed = description.GetProperty("scopes").EnumerateArray().Select(s => s.GetString()!).ToArray();
+        Assert.Equal(settings.ScopesFor(clientId).Order(), displayed.Order());
+        Assert.Equal(writer, displayed.Contains("lists.write"));
+        if (!writer)
+        {
+            var forged = await browser.PostAsync("/api/ai/oauth/authorize", Form(("client_id", clientId), ("request_uri", requestUri),
+                ("decision", "approve"), ("expected_account_id", session.Account.Id.ToString()), ("approved_scopes", requested)));
+            Assert.Equal(HttpStatusCode.BadRequest, forged.StatusCode);
+            await Assert.ThrowsAsync<myshoppinglist_api.Services.UserImportException>(() => service.ApproveAsync(session.Account.Id, clientId, ["lists.write"], default));
+            // A rejected final consent consumes its cached protocol request.
+            start = await remote.GetAsync(authorizationUrl);
+            consent = await remote.GetAsync(start.Headers.Location);
+            requestUri = QueryHelpers.ParseQuery(consent.Headers.Location!.Query)["request_uri"].ToString();
+        }
+        var approvedScopes = string.Join(' ', displayed.Append("offline_access"));
+        var approved = await browser.PostAsync("/api/ai/oauth/authorize", Form(("client_id", clientId), ("request_uri", requestUri),
+            ("decision", "approve"), ("expected_account_id", session.Account.Id.ToString()), ("approved_scopes", approvedScopes)));
+        Assert.True(approved.StatusCode == HttpStatusCode.Redirect, await approved.Content.ReadAsStringAsync());
+        var code = QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["code"].ToString();
+        var exchanged = await remote.PostAsync("/connect/token", Form(("client_id", clientId), ("grant_type", "authorization_code"),
+            ("redirect_uri", "https://client.example/callback"), ("code", code), ("code_verifier", verifier), ("resource", "https://localhost/mcp")));
+        Assert.True(exchanged.IsSuccessStatusCode, await exchanged.Content.ReadAsStringAsync());
+        var token = await exchanged.Content.ReadFromJsonAsync<JsonElement>();
+        var refresh = token.GetProperty("refresh_token").GetString()!;
+        Assert.Equal(approvedScopes.Split(' ').Order(), token.GetProperty("scope").GetString()!.Split(' ').Order());
+        remote.DefaultRequestHeaders.Authorization = new("Bearer", token.GetProperty("access_token").GetString());
+        await using var transport = new HttpClientTransport(new() { Endpoint = new("https://localhost/mcp"), TransportMode = HttpTransportMode.StreamableHttp }, remote);
+        await using var sdk = await McpClient.CreateAsync(transport);
+        Assert.NotEqual(true, (await sdk.CallToolAsync("get_current_list")).IsError);
+        var input = new Dictionary<string, object?> { ["requestId"] = Guid.NewGuid().ToString(), ["name"] = "Client cap fixture" };
+        var created = await sdk.CallToolAsync("create_list", input);
+        Assert.Equal(!writer, created.IsError == true);
+        if (writer) Assert.True((await sdk.CallToolAsync("create_list", input)).StructuredContent!.Value.GetProperty("replayed").GetBoolean());
+        // No existing access/refresh credential may outlive a narrower current client policy.
+        settings.Clients.Single(c => c.ClientId == clientId).AllowedScopes = ["lists.read"];
+        Assert.Equal(HttpStatusCode.Unauthorized, (await remote.PostAsJsonAsync("/mcp", new { })).StatusCode);
+        remote.DefaultRequestHeaders.Authorization = null;
+        var deniedRefresh = await remote.PostAsync("/connect/token", Form(("client_id", clientId), ("grant_type", "refresh_token"), ("refresh_token", refresh)));
+        Assert.Equal(HttpStatusCode.BadRequest, deniedRefresh.StatusCode);
+    }
+
     [PostgreSqlFact]
     public async Task Development_proxy_accepts_https_only_from_loopback_and_preserves_host_guard()
     {
@@ -150,7 +234,15 @@ public sealed class AiOAuthTests
         await using var transport = new HttpClientTransport(new() { Endpoint = new("https://localhost/mcp"),
             TransportMode = HttpTransportMode.StreamableHttp }, remote);
         await using var client = await McpClient.CreateAsync(transport);
-        Assert.Contains(await client.ListToolsAsync(), t => t.Name == "get_my_lists");
+        var discoveredTools = await client.ListToolsAsync();
+        Assert.Contains(discoveredTools, t => t.Name == "get_my_lists");
+        // MCP accepts any output value, but outputSchema itself must be a JSON object.
+        // A reflected return type of object otherwise emits boolean true and rejects the whole catalog in Claude.
+        Assert.All(discoveredTools, tool =>
+        {
+            Assert.Equal("object", tool.ProtocolTool.InputSchema.GetProperty("type").GetString());
+            if (tool.ProtocolTool.OutputSchema is { } schema) Assert.Equal(JsonValueKind.Object, schema.ValueKind);
+        });
         var result = await client.CallToolAsync("get_my_lists");
         Assert.NotEqual(true, result.IsError);
         Assert.NotNull(result.StructuredContent);
@@ -159,6 +251,17 @@ public sealed class AiOAuthTests
         Assert.Equal(true, (await client.CallToolAsync("get_list_items", new Dictionary<string, object?> { ["listId"] = other.ShoppingListId!.Value.ToString() })).IsError);
         var own = await client.CallToolAsync("get_list_items", new Dictionary<string, object?> { ["listId"] = session.ShoppingListId!.Value.ToString() });
         Assert.NotEqual(true, own.IsError);
+        var comparison = await client.CallToolAsync("get_list_items", new Dictionary<string, object?>
+        {
+            ["listId"] = session.ShoppingListId!.Value.ToString(), ["includeComparison"] = true,
+            ["retailerCodes"] = new[] { "coles", "woolworths", "aldi" }
+        });
+        Assert.NotEqual(true, comparison.IsError);
+        var compared = JsonSerializer.SerializeToElement(comparison.StructuredContent);
+        Assert.Equal("whole_active_list", compared.GetProperty("comparison").GetProperty("coverage").GetString());
+        Assert.Equal("https://frontend.example/?listId=" + session.ShoppingListId, compared.GetProperty("listUrl").GetString());
+        Assert.Equal(true, (await client.CallToolAsync("get_list_items", new Dictionary<string, object?>
+            { ["listId"] = other.ShoppingListId!.Value.ToString(), ["includeComparison"] = true })).IsError);
         using (var forgedOrigin = new HttpRequestMessage(HttpMethod.Post, "/mcp") { Content = JsonContent.Create(new { }) })
         {
             forgedOrigin.Headers.Add("Origin", "https://attacker.example");
@@ -199,10 +302,15 @@ public sealed class AiOAuthTests
     [PostgreSqlFact]
     public Task Enabling_write_tools_does_not_upgrade_a_read_only_grant() => SdkFlowAsync(true, false);
 
-    [PostgreSqlFact]
-    public Task Official_sdk_submits_reviews_and_selects_research_without_verifying_a_price() => SdkFlowAsync(true, true, true);
+    [PostgreSqlTheory]
+    [InlineData("test-ai", true)]
+    [InlineData("test-claude", true)]
+    [InlineData("test-ai", false)]
+    [InlineData("test-claude", false)]
+    public Task Official_sdk_submits_reviews_and_selects_research_without_verifying_a_price(string clientId, bool approveWrites) =>
+        SdkFlowAsync(true, approveWrites, true, clientId);
 
-    private static async Task SdkFlowAsync(bool enableWrites, bool approveWrites, bool research = false)
+    private static async Task SdkFlowAsync(bool enableWrites, bool approveWrites, bool research = false, string clientId = "test-ai")
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
         await using var app = new OAuthFactory(enableWrites, research);
@@ -218,7 +326,7 @@ public sealed class AiOAuthTests
             Endpoint = new("https://localhost/mcp"), TransportMode = HttpTransportMode.StreamableHttp,
             OAuth = new ClientOAuthOptions
             {
-                ClientId = "test-ai", RedirectUri = new("https://client.example/callback"), Scopes = scopes,
+                ClientId = clientId, RedirectUri = new("https://client.example/callback"), Scopes = scopes,
                 AuthorizationCallbackHandler = async (flow, ct) =>
                 {
                     callbacks++;
@@ -226,12 +334,12 @@ public sealed class AiOAuthTests
                     Assert.Equal(HttpStatusCode.Redirect, cached.StatusCode);
                     var consent = await browser.GetAsync(cached.Headers.Location, ct);
                     var requestUri = QueryHelpers.ParseQuery(consent.Headers.Location!.Query)["request_uri"].ToString();
-                    var preview = await browser.PostAsync("/api/ai/oauth/preview", Form(("request_uri", requestUri)), ct);
+                    var preview = await browser.PostAsync("/api/ai/oauth/preview", Form(("request_uri", requestUri), ("client_id", clientId)), ct);
                     preview.EnsureSuccessStatusCode();
                     var description = await preview.Content.ReadFromJsonAsync<JsonElement>(ct);
                     var approved = await browser.PostAsync("/api/ai/oauth/authorize", Form(("request_uri", requestUri),
                         ("decision", "approve"), ("expected_account_id", description.GetProperty("accountId").GetString()!),
-                        ("approved_scopes", string.Join(' ', scopes))), ct);
+                        ("approved_scopes", string.Join(' ', scopes)), ("client_id", clientId)), ct);
                     Assert.Equal(HttpStatusCode.Redirect, approved.StatusCode);
                     var callback = QueryHelpers.ParseQuery(approved.Headers.Location!.Query);
                     return new AuthorizationResult { Code = callback["code"]!, State = callback["state"]!, Iss = callback["iss"] };
@@ -247,6 +355,22 @@ public sealed class AiOAuthTests
         if (research)
         {
             var request = ResearchTests.Submission();
+            if (!approveWrites)
+            {
+                var denied = await client.CallToolAsync("submit_product_research", new Dictionary<string, object?> { ["submission"] = request });
+                Assert.Equal("insufficient_scope", denied.StructuredContent!.Value.GetProperty("error").GetString());
+                var deniedList = await client.CallToolAsync("create_list", new Dictionary<string, object?> { ["requestId"] = Guid.NewGuid().ToString(), ["name"] = "Denied" });
+                Assert.Equal("insufficient_scope", deniedList.StructuredContent!.Value.GetProperty("error").GetString());
+                return;
+            }
+            var invalid = await client.CallToolAsync("submit_product_research", new Dictionary<string, object?> {
+                ["submission"] = request with { Issues = [new("woolworths", "invented-private-code", "PRIVATE EVIDENCE")] } });
+            Assert.True(invalid.IsError);
+            Assert.Equal("invalid_arguments", invalid.StructuredContent!.Value.GetProperty("error").GetString());
+            Assert.Equal("issues[0].code", invalid.StructuredContent.Value.GetProperty("field").GetString());
+            Assert.Contains("price_unavailable", invalid.StructuredContent.Value.GetProperty("allowedValues").EnumerateArray().Select(x => x.GetString()));
+            Assert.DoesNotContain("PRIVATE EVIDENCE", invalid.StructuredContent.Value.ToString());
+            request = request with { RequestId = Guid.NewGuid() };
             var submitted = await client.CallToolAsync("submit_product_research", new Dictionary<string, object?> { ["submission"] = request });
             Assert.NotEqual(true, submitted.IsError);
             var jobId = submitted.StructuredContent!.Value.GetProperty("researchJobId").GetString()!;
@@ -300,11 +424,24 @@ public sealed class AiOAuthTests
     private static FormUrlEncodedContent Form(params (string Key, string Value)[] fields) => new(fields
         .Append((Key: "client_id", Value: "test-ai")).DistinctBy(f => f.Key).Select(f => new KeyValuePair<string, string>(f.Key, f.Value)));
 
-    private sealed class OAuthFactory(bool enableWrites = false, bool research = false, bool loopbackProxy = false) : WebApplicationFactory<Program>
+    private sealed class OAuthFactory : WebApplicationFactory<Program>
     {
+        private readonly bool enableWrites, research, loopbackProxy, clientLimits;
+        private readonly string contentRoot;
+        public OAuthFactory(bool enableWrites = false, bool research = false, bool loopbackProxy = false, bool clientLimits = false)
+        {
+            (this.enableWrites, this.research, this.loopbackProxy, this.clientLimits) = (enableWrites, research, loopbackProxy, clientLimits);
+            contentRoot = Directory.CreateTempSubdirectory("codex-oauth-").FullName;
+            foreach (var file in new[] { "appsettings.json", "appsettings.Development.json" })
+                if (File.Exists(Path.Combine(AppContext.BaseDirectory, file)))
+                    File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(contentRoot, file));
+        }
         public OAuthClock Clock { get; } = new();
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
+            // Program reads developer settings before service registration. Use a
+            // fixture root without appsettings.Local.json from the beginning.
+            builder.UseContentRoot(contentRoot);
             builder.UseEnvironment("Development");
             builder.UseSetting("AiIntegration:DevelopmentLoopbackProxy", loopbackProxy ? "true" : "false");
             foreach (var (key, value) in new Dictionary<string, string> { ["Enabled"] = "true", ["Issuer"] = "https://localhost/",
@@ -322,6 +459,24 @@ public sealed class AiOAuthTests
                     builder.UseSetting("AiIntegration:AllowedScopes:4", "research.write");
                 }
             }
+            if (research && !clientLimits)
+            {
+                builder.UseSetting("AiIntegration:Clients:1:ClientId", "test-claude");
+                builder.UseSetting("AiIntegration:Clients:1:DisplayName", "Claude fixture");
+                builder.UseSetting("AiIntegration:Clients:1:RedirectUris:0", "https://client.example/callback");
+                foreach (var (value, index) in new[] { "lists.read", "products.read", "lists.write", "research.read", "research.write" }.Select((s, i) => (s, i)))
+                    builder.UseSetting($"AiIntegration:Clients:1:AllowedScopes:{index}", value);
+            }
+            if (clientLimits)
+            {
+                builder.UseSetting("AiIntegration:Clients:0:AllowedScopes:0", "lists.read");
+                builder.UseSetting("AiIntegration:Clients:0:AllowedScopes:1", "products.read");
+                builder.UseSetting("AiIntegration:Clients:1:ClientId", "test-writer");
+                builder.UseSetting("AiIntegration:Clients:1:DisplayName", "Test writer");
+                builder.UseSetting("AiIntegration:Clients:1:RedirectUris:0", "https://client.example/callback");
+                foreach (var (value, index) in new[] { "lists.read", "products.read", "lists.write", "research.read", "research.write" }.Select((s, i) => (s, i)))
+                    builder.UseSetting($"AiIntegration:Clients:1:AllowedScopes:{index}", value);
+            }
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
@@ -336,7 +491,17 @@ public sealed class AiOAuthTests
             client.DefaultRequestHeaders.Add(CookieRequestProtection.HeaderName, "1");
             return client;
         }
-        public override async ValueTask DisposeAsync() { await base.DisposeAsync(); await Serilog.Log.CloseAndFlushAsync(); }
+        public override async ValueTask DisposeAsync()
+        {
+            try { await base.DisposeAsync(); await Serilog.Log.CloseAndFlushAsync(); }
+            finally
+            {
+                var root = Path.GetFullPath(contentRoot);
+                if (!root.StartsWith(Path.Combine(Path.GetFullPath(Path.GetTempPath()), "codex-oauth-"), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Unexpected OAuth fixture directory.");
+                Directory.Delete(root, true);
+            }
+        }
     }
     private sealed class OAuthClock : TimeProvider
     {

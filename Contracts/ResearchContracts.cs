@@ -18,7 +18,8 @@ public sealed record TissueAttributes(int? Rolls = null, int? SheetsPerRoll = nu
 public sealed record ResearchIssueInput(string Retailer, string Code, string Detail);
 public sealed record ResearchCandidateView(Guid Id, ResearchCandidateInput Report, string Validation,
     string[] Issues, string PriceVerification, decimal? ComparableUnitPrice, string? UnitBasis,
-    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? SelectedProductId);
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? SelectedProductId,
+    WebsitePriceVerificationResult? WebsiteVerification = null);
 public sealed record ResearchIssueView(Guid Id, string Retailer, string Code, string Detail, string Status,
     int Revision, string? Resolution, string Target = "");
 public sealed record ResearchReview(Guid Id, string Query, string WorkflowVersion, string Status,

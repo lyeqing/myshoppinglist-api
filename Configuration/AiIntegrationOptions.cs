@@ -18,6 +18,15 @@ public sealed class AiIntegrationOptions
     public int RequestsPerMinute { get; set; } = 120;
     public string[] AllowedScopes { get; set; } = ["lists.read", "products.read"];
     public AiClientOptions[] Clients { get; set; } = [];
+
+    // Missing client limits retain legacy configuration behaviour; explicit limits
+    // can only narrow the server's enabled scopes. Unknown clients have no access.
+    public string[] ScopesFor(string? clientId)
+    {
+        var client = Clients.FirstOrDefault(c => c.ClientId == clientId);
+        return client is null ? [] : (client.AllowedScopes ?? AllowedScopes)
+            .Where(s => AllowedScopes.Contains(s, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToArray();
+    }
 }
 
 public sealed class AiClientOptions
@@ -25,4 +34,5 @@ public sealed class AiClientOptions
     public string ClientId { get; set; } = "";
     public string DisplayName { get; set; } = "";
     public string[] RedirectUris { get; set; } = [];
+    public string[]? AllowedScopes { get; set; }
 }

@@ -5,6 +5,7 @@ namespace myshoppinglist_api.Data;
 
 public class MyShoppingListDbContext(DbContextOptions<MyShoppingListDbContext> options) : DbContext(options)
 {
+    public DbSet<WebsitePriceVerification> WebsitePriceVerifications => Set<WebsitePriceVerification>();
     public DbSet<ExternalIdentity> ExternalIdentities => Set<ExternalIdentity>();
     public DbSet<ExternalAuthFlow> ExternalAuthFlows => Set<ExternalAuthFlow>();
     public DbSet<ResearchJob> ResearchJobs => Set<ResearchJob>();

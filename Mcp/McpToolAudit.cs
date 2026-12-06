@@ -40,6 +40,13 @@ public static class McpToolAudit
                 return new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = "conflict: refresh before retrying" }],
                     StructuredContent = JsonSerializer.SerializeToElement(conflict.Details, new JsonSerializerOptions(JsonSerializerDefaults.Web)) };
             }
+            catch (McpInputException error)
+            {
+                outcome = "rejected";
+                return new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = "invalid_arguments: " + error.Message }],
+                    StructuredContent = JsonSerializer.SerializeToElement(new { version = 1, error = "invalid_arguments",
+                        field = error.Field, reason = error.Message, allowedValues = error.AllowedValues }) };
+            }
             catch (McpException error)
             {
                 outcome = "rejected";
@@ -71,4 +78,11 @@ public static class McpToolAudit
         IsError = true, Content = [new TextContentBlock { Text = code }],
         StructuredContent = JsonSerializer.SerializeToElement(new { version = 1, error = code })
     };
+}
+
+// Safe guidance authored by the server, never raw exception or source text.
+public sealed class McpInputException(string field, string reason, string[]? allowedValues = null) : McpException(reason)
+{
+    public string Field { get; } = field;
+    public string[] AllowedValues { get; } = allowedValues ?? [];
 }

@@ -147,6 +147,8 @@ try
     builder.Services.AddOptions<ResearchOptions>().BindConfiguration("Research").ValidateDataAnnotations().ValidateOnStart();
     builder.Services.AddScoped<ResearchEvidenceValidator>();
     builder.Services.AddScoped<ResearchService>();
+    builder.Services.AddScoped<WebsitePriceVerificationService>();
+    builder.Services.AddSingleton<RetailerPriceVerificationPolicy>();
     builder.Services.AddScoped<McpMutationCoordinator>();
     builder.Services.AddScoped<ShoppingPreferencesService>();
     builder.Services.Configure<UserExtensionOptions>(builder.Configuration.GetSection(UserExtensionOptions.SectionName));
@@ -302,6 +304,7 @@ try
     app.MapExtensionBridgeEndpoints();
     app.MapAiIntegration();
     app.MapResearchEndpoints();
+    app.MapWebsitePriceVerificationEndpoints();
     app.MapProductLibraryEndpoints();
     app.MapPackDiscoveryEndpoints();
     app.MapBrandDiscoveryEndpoints();

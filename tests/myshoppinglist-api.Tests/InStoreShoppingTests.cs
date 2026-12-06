@@ -11,6 +11,89 @@ namespace myshoppinglist_api.Tests;
 public class InStoreShoppingTests
 {
     [PostgreSqlFact]
+    public async Task Ai_comparison_is_private_scope_separated_quantity_aware_and_honest_about_coverage()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var db = new MyShoppingListDbContext(new DbContextOptionsBuilder<MyShoppingListDbContext>()
+            .UseNpgsql(Environment.GetEnvironmentVariable("MYSHOPPINGLIST_TEST_CONNECTION")!).Options);
+        var clock = new PersistenceClock();
+        var now = clock.GetUtcNow().UtcDateTime;
+        var owner = new UserAccount { DisplayName = "Owner", Email = "comparison@example.test", PasswordHash = "fixture", PasswordSalt = "fixture", CreatedDate = now, UpdatedDate = now };
+        var other = new UserAccount { DisplayName = "Other", Email = "other@example.test", PasswordHash = "fixture", PasswordSalt = "fixture", CreatedDate = now, UpdatedDate = now };
+        db.AddRange(owner, other);
+        await db.SaveChangesAsync();
+        var list = new ShoppingList { UserAccountId = owner.Id, Name = "Comparison", CreatedDate = now, UpdatedDate = now };
+        db.Add(list);
+        await db.SaveChangesAsync();
+        var shops = await db.Shops.Where(s => s.Code == "coles" || s.Code == "woolworths" || s.Code == "aldi").ToDictionaryAsync(s => s.Code);
+        async Task<Product> Item(long? account, string name, int quantity = 1, bool hidden = false, bool purchased = false)
+        {
+            var p = new Product { UserAccountId = account, Name = name, CreatedDate = now, UpdatedDate = now };
+            db.Add(new ShoppingListProduct { ShoppingListId = list.Id, Product = p, Quantity = quantity, IsHidden = hidden,
+                IsPurchased = purchased, AddedDate = now, UpdatedDate = now });
+            await db.SaveChangesAsync();
+            return p;
+        }
+        async Task<ShopProductPrice> Price(Product product, string retailer, decimal amount, PriceScope scope = PriceScope.National)
+        {
+            var mapping = await db.ShopProducts.SingleOrDefaultAsync(m => m.ProductId == product.Id && m.ShopId == shops[retailer].Id);
+            mapping ??= new ShopProduct { UserAccountId = product.UserAccountId, Product = product, ShopId = shops[retailer].Id,
+                MatchType = MatchType.Exact, NameAtShop = product.Name, ProductUrl = "https://www.coles.com.au/product/test-" + product.Id, FirstFoundDate = now, LastFoundDate = now };
+            var p = new ShopProductPrice { UserAccountId = product.UserAccountId, ShopProduct = mapping, Price = amount,
+                PriceScope = scope, SourceType = SourceType.BrowserExtension, SourceUrl = mapping.ProductUrl,
+                CheckedDate = now, CreatedDate = now, UpdatedDate = now };
+            db.Add(p); await db.SaveChangesAsync(); return p;
+        }
+        var milk = await Item(owner.Id, "Milk", 2);
+        var coles = await Price(milk, "coles", 10);
+        await Price(milk, "woolworths", 8);
+        await Price(milk, "coles", 7, PriceScope.Online);
+        var bread = await Item(owner.Id, "Bread");
+        await Price(bread, "coles", 6);
+        await Price(await Item(null, "Legacy shared"), "coles", 1);
+        await Price(await Item(other.Id, "Foreign"), "coles", 1);
+        await Price(await Item(owner.Id, "Hidden", hidden: true), "coles", 1);
+        await Price(await Item(owner.Id, "Purchased", purchased: true), "coles", 1);
+        var service = new InStoreShoppingService(db, clock, new());
+        async Task<ShoppingListComparisonResult> Read(string[]? codes = null) => (await service.ReadComparisonAsync(owner.Id, list.Id, codes ?? ["coles", "woolworths"], default))!;
+        var comparison = await Read();
+        Assert.Equal(3, comparison.RemainingItemCount); // Shared item remains an unpriced requirement.
+        var national = comparison.Groups.Single(g => g.PriceScope == "National");
+        Assert.Equal(1, national.CommonItemCount);
+        Assert.Equal(16m, national.CommonSplitSubtotal);
+        Assert.Equal(26m, national.Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        Assert.Equal(20m, national.Stores.Single(s => s.RetailerCode == "coles").CommonSubtotal);
+        Assert.Equal(2, national.Stores.Single(s => s.RetailerCode == "woolworths").MissingItemCount);
+        Assert.Equal(14m, comparison.Groups.Single(g => g.PriceScope == "Online").Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        Assert.Equal(0, (await Read(["coles", "woolworths", "aldi"])).Groups[0].CommonItemCount);
+        Assert.Null(await service.ReadComparisonAsync(other.Id, list.Id, null, default));
+        foreach (var source in new[] { SourceType.AiResearch, SourceType.Other, SourceType.Manual })
+        {
+            coles.SourceType = source; await db.SaveChangesAsync();
+            Assert.Equal(6m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        }
+        coles.SourceType = SourceType.RetailerPage; coles.SpecialType = "MULTI_SAVE"; coles.SpecialDescription = "2 for $15";
+        await db.SaveChangesAsync();
+        Assert.Equal(21m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        coles.SpecialDescription = "Members only: 2 for $15"; await db.SaveChangesAsync();
+        Assert.Equal(6m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        coles.SpecialType = null; coles.SpecialDescription = null; coles.CheckedDate = now.AddDays(-8); await db.SaveChangesAsync();
+        Assert.Equal(6m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        coles.CheckedDate = now; coles.PriceScope = PriceScope.Unknown; await db.SaveChangesAsync();
+        Assert.Equal(6m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        coles.PriceScope = PriceScope.National;
+        coles.ShopLocation = new ShopLocation { ShopId = shops["coles"].Id, Name = "Local branch", CreatedDate = now, UpdatedDate = now };
+        await db.SaveChangesAsync();
+        Assert.Equal(6m, (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "coles").KnownSubtotal);
+        owner.CompareOnlyPreferredShops = true;
+        db.Add(new UserPreferredShop { UserAccountId = owner.Id, ShopId = shops["coles"].Id, IsEnabled = true });
+        await db.SaveChangesAsync();
+        Assert.Equal("disabled_by_preferences", (await Read()).Groups[0].Stores.Single(s => s.RetailerCode == "woolworths").Status);
+        list.IsArchived = true; await db.SaveChangesAsync();
+        Assert.Null(await service.ReadComparisonAsync(owner.Id, list.Id, null, default));
+    }
+
+    [PostgreSqlFact]
     public async Task Private_aldi_observations_are_available_in_store_without_sharing_legacy_or_foreign_prices()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();

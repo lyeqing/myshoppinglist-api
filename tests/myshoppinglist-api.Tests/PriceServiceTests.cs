@@ -14,6 +14,17 @@ namespace myshoppinglist_api.Tests;
 public class PriceServiceTests
 {
     [PostgreSqlFact]
+    public async Task Website_price_save_requires_an_independent_matching_receipt()
+    {
+        await using var scope = await PersistenceScope.CreateAsync();
+        var saved = await scope.SaveAsync();
+        var mapping = await scope.Db.ShopProducts.SingleAsync(p => p.Id == saved.ShopProductId);
+        var result = await Service(scope).SaveWebsiteVerifiedAsync(scope.UserId, mapping,
+            scope.Offer with { SourceType = SourceType.RetailerPage, PriceScope = PriceScope.Online }, Guid.NewGuid(), default);
+        Assert.Equal("website_verification_required", result.ErrorCode);
+        Assert.Single(await scope.Db.ShopProductPriceHistory.ToArrayAsync());
+    }
+    [PostgreSqlFact]
     public async Task Legacy_price_path_rejects_a_mapping_with_forged_ownership_or_identity()
     {
         await using var scope = await PersistenceScope.CreateAsync();

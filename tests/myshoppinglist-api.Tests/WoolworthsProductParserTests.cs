@@ -96,4 +96,55 @@ public class WoolworthsProductParserTests
     [InlineData("https://www.woolworths.com.au/shop/search/products", null)]
     [InlineData("https://evil.example/shop/productdetails/32731", null)]
     public void Product_urls_are_restricted(string url, string? expected) => Assert.Equal(expected, WoolworthsProductParser.ProductCode(new(url)));
+
+    // Sanitized fields observed 5 December 2026. This is a parser fixture, not live price certification.
+    internal static string WeetBixPage(Action<JsonObject, JsonObject>? change = null)
+    {
+        var ld = JsonNode.Parse("""
+            {"@type":"Product","name":"Weet-Bix Breakfast Cereal 575g","brand":{"@type":"Organization","name":"Weet-Bix"},
+            "sku":"793114","gtin":"19300652805045","offers":{"@type":"Offer","url":"https://www.woolworths.com.au/shop/productdetails/793114/weet-bix-breakfast-cereal",
+            "price":5,"priceCurrency":"AUD","availability":"http://schema.org/InStock","seller":{"name":"Woolworths"},
+            "priceSpecification":{"@type":"UnitPriceSpecification","priceCurrency":"AUD","priceType":"https://schema.org/ListPrice","price":0.87,"unitText":"575g"}}}
+            """)!.AsObject();
+        var state = JsonNode.Parse("""
+            {"Stockcode":793114,"Barcode":"19300652805045","GtinFormat":14,"Brand":"Weet-Bix",
+            "DisplayName":"Weet-Bix Breakfast Cereal 575g","PackageSize":"575g","Unit":"Each",
+            "Price":5,"InstorePrice":5,"CupPrice":0.87,"CupMeasure":"100G","IsInStock":true,
+            "IsOnSpecial":false,"IsEdrSpecial":false,"IsMarketProduct":false,"IsOnlineOnly":false}
+            """)!.AsObject();
+        change?.Invoke(ld, state);
+        var next = new JsonObject { ["props"] = new JsonObject { ["pageProps"] = new JsonObject {
+            ["pdDetails"] = new JsonObject { ["Product"] = state }, ["isRestrictedProduct"] = false } } };
+        return $"<script type='application/ld+json'>{ld.ToJsonString()}</script><script id='__NEXT_DATA__' type='application/json'>{next.ToJsonString()}</script>";
+    }
+
+    [Fact]
+    public async Task Current_page_shape_retains_observed_identity_and_unit_measure_without_inventing_scope_or_pack_count()
+    {
+        var product = Success(await new WoolworthsProductParser().ParseAsync(new(new("https://www.woolworths.com.au/shop/productdetails/793114"), WeetBixPage(), Checked), default));
+        Assert.Equal("19300652805045", product.Identity.GTIN); Assert.Equal("Weet-Bix", product.Identity.Brand);
+        Assert.Null(product.Identity.PackQuantity); Assert.Equal(575, product.Identity.PackSize);
+        var offer = Assert.IsType<ProviderResult<ShopProductOffer>.Success>(product.Offer).Value;
+        Assert.Equal(5, offer.Price); Assert.Equal(0.87m, offer.UnitPrice); Assert.Equal("100G", offer.UnitPriceUnit);
+        Assert.Equal(PriceScope.Unknown, offer.PriceScope); Assert.Null(offer.Location);
+    }
+
+    [Theory]
+    [InlineData("Stockcode", "999")]
+    [InlineData("Barcode", "9300675014779")]
+    [InlineData("Brand", "Another brand")]
+    [InlineData("PackageSize", "375g")]
+    public async Task Current_state_conflicts_are_not_hidden_by_json_ld(string key, string value)
+    {
+        var result = await new WoolworthsProductParser().ParseAsync(new(new("https://www.woolworths.com.au/shop/productdetails/793114"),
+            WeetBixPage((_, state) => state[key] = value), Checked), default);
+        Assert.Equal("product_identity_conflict", Assert.IsType<ProviderResult<ExtractedShopProduct>.Failure>(result).Error.Code);
+    }
+
+    [Fact]
+    public async Task Malformed_or_duplicate_state_cannot_silently_drop_restrictions()
+    {
+        foreach (var extra in new[] { "<script id='__NEXT_DATA__'>{bad</script>", "<script id='__NEXT_DATA__'>{}</script><script id='__NEXT_DATA__'>{}</script>" })
+            Assert.IsType<ProviderResult<ExtractedShopProduct>.Failure>(await Parse(Change((_, _) => { }, false) + extra));
+    }
 }

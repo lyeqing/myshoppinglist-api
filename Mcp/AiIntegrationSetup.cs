@@ -128,10 +128,16 @@ public static class AiIntegrationSetup
         if (o.Clients.Select(c => c.ClientId).Distinct(StringComparer.Ordinal).Count() != o.Clients.Length)
             throw new InvalidOperationException("AI client IDs must be unique.");
         foreach (var c in o.Clients)
+        {
             if (string.IsNullOrWhiteSpace(c.ClientId) || c.ClientId.Length > 100 || string.IsNullOrWhiteSpace(c.DisplayName)
                 || c.DisplayName.Length > 200 || c.RedirectUris.Length == 0 || c.RedirectUris.Any(s =>
                     !Uri.TryCreate(s, UriKind.Absolute, out var u) || u.UserInfo.Length != 0 || u.Fragment.Length != 0
                     || !(u.Scheme == "https" || development && u.Scheme == "http" && u.IsLoopback)))
                 throw new InvalidOperationException("AI clients require explicit names and exact HTTPS callback URLs (loopback HTTP is development-only).");
+            if (c.AllowedScopes is { } clientScopes && (clientScopes.Length == 0
+                || clientScopes.Distinct(StringComparer.Ordinal).Count() != clientScopes.Length
+                || clientScopes.Any(s => !o.AllowedScopes.Contains(s, StringComparer.Ordinal))))
+                throw new InvalidOperationException("AI client scopes must be a nonempty, distinct subset of enabled server scopes.");
+        }
     }
 }

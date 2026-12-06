@@ -34,6 +34,9 @@ public static class ResearchEndpoints
             && (expected.Count != 1 || !long.TryParse(expected.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id != Account(c)))
             return Results.Problem(statusCode: 409, title: "Your account changed. Reload research before continuing.");
         try { return Results.Ok(await action()); }
+        catch (ResearchValidationException e) { return Results.Problem(statusCode: 400,
+            title: e.Message + (e.AllowedValues.Length == 0 ? "" : " Allowed values: " + string.Join(", ", e.AllowedValues) + "."),
+            extensions: new Dictionary<string, object?> { ["field"] = e.Field, ["allowedValues"] = e.AllowedValues }); }
         catch (UserImportException e) { return Results.Problem(statusCode: e.Status, title: e.Message); }
         catch (ModelContextProtocol.McpException e) { return Results.Problem(statusCode: e.Message == "request_id_conflict" ? 409 : 403,
             title: e.Message == "request_id_conflict" ? "This request ID was already used with different information." : "This account is unavailable for research."); }

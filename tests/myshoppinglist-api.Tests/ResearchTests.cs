@@ -30,6 +30,43 @@ public sealed class ResearchTests
             "Synthetic fixture: 12 rolls, 180 sheets per roll, 3 ply; reported AUD 10.", DateTimeOffset.UtcNow.AddMinutes(-2),
             10, Tissue: new(12, 180, 3, 100, 100))]);
 
+    [Fact]
+    public void Instructions_publish_supported_issue_codes_and_a_valid_example()
+    {
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(ResearchWorkflow.Instructions(), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        Assert.Equal(ResearchWorkflow.IssueCodes, json.GetProperty("supportedIssueCodes").EnumerateArray().Select(x => x.GetString()!));
+        Assert.Contains(json.GetProperty("fallbackResponseFormat").GetProperty("issues")[0].GetProperty("code").GetString(), ResearchWorkflow.IssueCodes);
+        Assert.Equal(1000, json.GetProperty("maxIssueDetailLength").GetInt32());
+    }
+
+    [PostgreSqlFact]
+    public async Task Invalid_issue_returns_safe_guidance_without_persisting_and_corrected_submission_succeeds()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory(); using var owner = app.Client();
+        await Register(owner);
+        var request = Submission() with { Issues = [new("woolworths", "invented-private-code", "Private source evidence")] };
+        var response = await owner.PostAsJsonAsync("/api/research", request);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+        Assert.Equal("issues[0].code", error.GetProperty("field").GetString());
+        Assert.Contains("price_unavailable", error.GetProperty("title").GetString());
+        Assert.DoesNotContain("Private source", error.ToString());
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+            Assert.Empty(await db.ResearchJobs.ToArrayAsync());
+            Assert.Empty(await db.ResearchCandidates.ToArrayAsync());
+            Assert.Empty(await db.McpMutationReceipts.ToArrayAsync());
+        }
+        var corrected = request with { RequestId = Guid.NewGuid(), Issues = [new("woolworths", "price_unavailable", "No price shown.")] };
+        var receipt = await Post<McpMutationResult>(owner, "/api/research", corrected);
+        Assert.True((await Post<McpMutationResult>(owner, "/api/research", corrected)).Replayed);
+        var review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{receipt.ResearchJobId}"))!;
+        Assert.Equal("AcceptedUnverified", Assert.Single(review.Candidates).Validation);
+        Assert.Contains(review.Issues, x => x.Code == "price_unavailable");
+    }
+
     public static IEnumerable<object[]> GroceryExamples()
     {
         yield return ["Milk 2L", 2000m, "mL", 4m, 0.2m];
@@ -123,6 +160,7 @@ public sealed class ResearchTests
         Assert.Equal("PartiallyCompleted", review.Status);
         Assert.Single(review.Candidates, c => c.Validation == "Rejected");
         var candidate = Assert.Single(review.Candidates, c => c.Validation == "AcceptedUnverified");
+        Assert.Null(candidate.WebsiteVerification); // AI acceptance alone never creates independent evidence.
         Assert.Equal(decimal.Round(10m / 2160m * 100, 4), candidate.ComparableUnitPrice);
         Assert.Empty((await owner.GetFromJsonAsync<ShoppingListItemPage>($"/api/shopping-lists/{first.ShoppingListId}/items"))!.Items);
         var choice = new ResearchSelection(Guid.NewGuid(), candidate.Id, first.ShoppingListId!.Value, 3);
@@ -229,11 +267,22 @@ public sealed class ResearchTests
         var candidate = new ResearchCandidate { Id = Guid.NewGuid(), ResearchJobId = job.Id, UserAccountId = f.A.Id,
             Key = "private", ReportJson = "{\"fixture\":true}", SelectedProductId = product.Id };
         f.Db.Add(candidate); await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear();
+        var mapping = new ShopProduct { UserAccountId = f.A.Id, ProductId = product.Id,
+            ShopId = (await f.Db.Shops.SingleAsync(s => s.Code == "coles")).Id,
+            ProductUrl = "https://www.coles.com.au/product/private-receipt-98765", NameAtShop = product.Name,
+            FirstFoundDate = f.Past, LastFoundDate = f.Past };
+        f.Db.Add(mapping); await f.Db.SaveChangesAsync();
+        var receipt = new WebsitePriceVerification { Id = Guid.NewGuid(), UserAccountId = f.A.Id, RequestId = Guid.NewGuid(),
+            CandidateId = candidate.Id, MappingId = mapping.Id, Url = mapping.ProductUrl, InputHash = "fixture",
+            CreatedAt = f.Past, CompletedAt = f.Past, ExpectedUpdatedDate = f.Past, Status = "NotComparable", ResultJson = "{\"preserve\":true}" };
+        f.Db.Add(receipt); await f.Db.SaveChangesAsync(); f.Db.ChangeTracker.Clear();
         var plan = await f.Service.PreviewAsync(); Assert.Empty(plan.Conflicts);
         await f.Service.RehearseAsync(plan.PlanHash);
         var after = await f.Db.ResearchCandidates.AsNoTracking().SingleAsync();
         Assert.Equal(candidate.ReportJson, after.ReportJson); Assert.Equal(product.Id, after.SelectedProductId);
         Assert.Equal(job.Query, (await f.Db.ResearchJobs.AsNoTracking().SingleAsync()).Query);
+        var preservedReceipt = await f.Db.WebsitePriceVerifications.AsNoTracking().SingleAsync();
+        Assert.Equal(receipt.ResultJson, preservedReceipt.ResultJson); Assert.Equal(mapping.Id, preservedReceipt.MappingId);
         Assert.Equal("Private research fixture", (await f.Db.Products.AsNoTracking().SingleAsync(p => p.Id == product.Id)).Name);
         await Assert.ThrowsAsync<PostgresException>(() => f.Db.ResearchCandidates.ExecuteUpdateAsync(s => s.SetProperty(c => c.SelectedProductId, f.Source.Id)));
         await Assert.ThrowsAsync<PostgresException>(() => f.Db.ResearchCandidates.ExecuteUpdateAsync(s => s.SetProperty(c => c.SelectedProductId,
