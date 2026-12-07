@@ -97,6 +97,9 @@ public sealed class EmailOutboxService(MyShoppingListDbContext db, IDataProtecti
                     + "\n\nThis link expires within 15 minutes and can be used once. If you did not request it, ignore this message. Your password has not changed.");
             }
             // Claims are committed before SMTP; no customer/account lock is held over the network.
+            // Customer security notices share this kind with incidents; only the linked record selects the incident sender.
+            message = message with { IsIncident = row.Kind == "security_alert"
+                && await db.AlertDeliveries.AnyAsync(d => d.Id == row.Id, ct) };
             if (!await db.EmailOutboxMessages.AnyAsync(e => e.Id == row.Id && e.Status == "sending" && e.ClaimToken == row.ClaimToken, ct)) return true;
             await transport.SendAsync(row.Id, message, ct);
             await FinishAsync(row, "sent", ct);

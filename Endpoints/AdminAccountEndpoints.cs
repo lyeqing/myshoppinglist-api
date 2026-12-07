@@ -15,6 +15,12 @@ public static class AdminAccountEndpoints
             try { return await next(context); }
             catch (UserImportException e) { return Results.Problem(statusCode: e.Status, title: e.Message); }
         });
+        group.MapGet("/query", async (string? search, string? state, string? sort, string? direction, int? page, int? pageSize,
+            HttpContext context, AdminAccountService service, CancellationToken ct) => Results.Ok(await service.QueryAsync(
+                long.Parse(context.User.FindFirstValue(ClaimTypes.NameIdentifier)!),
+                new(search, state, sort ?? "created", direction ?? "desc", page ?? 1, pageSize ?? 25), ct)));
+        group.MapGet("/{id:long}/usage", async (long id, HttpContext context, AdminAccountService service, CancellationToken ct) =>
+            Results.Ok(await service.UsageAsync(long.Parse(context.User.FindFirstValue(ClaimTypes.NameIdentifier)!), id, ct)));
         group.MapGet("", async (string? search, string? state, MyShoppingListDbContext db, CancellationToken ct) => {
             var query = db.UserAccounts.AsNoTracking();
             if (state is not (null or "" or "trial" or "free" or "paid" or "suspended")) throw new UserImportException(400, "Choose a valid account filter.");
