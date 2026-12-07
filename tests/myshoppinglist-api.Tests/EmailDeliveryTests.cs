@@ -23,12 +23,18 @@ public sealed class EmailDeliveryTests
         Assert.Equal(valid, SmtpEmailTransport.Valid(options, development));
     }
 
-    [Fact]
-    public async Task Transport_sends_only_to_the_local_smtp_fixture_and_hides_multiple_recipients()
+    [Theory]
+    [InlineData(false, false, "alerts@example.test", null)]
+    [InlineData(true, false, "alerts@example.test", null)]
+    [InlineData(false, true, "noreply@example.test", "support@example.test")]
+    [InlineData(true, true, "error@example.test", null)]
+    public async Task Transport_sends_only_to_the_local_smtp_fixture_and_hides_multiple_recipients(
+        bool incident, bool separateSenders, string expectedSender, string? expectedReplyTo)
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         var recipients = new List<string>(); var data = new StringBuilder();
+        string? envelopeSender = null;
         var smtp = Task.Run(async () =>
         {
             using var client = await listener.AcceptTcpClientAsync(cancellation.Token);
@@ -38,7 +44,7 @@ public sealed class EmailDeliveryTests
             while (await reader.ReadLineAsync(cancellation.Token) is { } line)
             {
                 if (line.StartsWith("EHLO", StringComparison.Ordinal)) { await writer.WriteLineAsync("250-local-fixture"); await writer.WriteLineAsync("250 SIZE 100000"); }
-                else if (line.StartsWith("MAIL FROM:", StringComparison.Ordinal)) await writer.WriteLineAsync("250 sender accepted");
+                else if (line.StartsWith("MAIL FROM:", StringComparison.Ordinal)) { envelopeSender = line; await writer.WriteLineAsync("250 sender accepted"); }
                 else if (line.StartsWith("RCPT TO:", StringComparison.Ordinal)) { recipients.Add(line); await writer.WriteLineAsync("250 recipient accepted"); }
                 else if (line == "DATA")
                 {
@@ -51,15 +57,39 @@ public sealed class EmailDeliveryTests
             }
         }, cancellation.Token);
         var settings = Settings(); settings.Port = ((IPEndPoint)listener.LocalEndpoint).Port; settings.AllowLoopbackWithoutTls = true;
+        if (separateSenders)
+        {
+            settings.FromAddress = "noreply@example.test";
+            settings.IncidentFromAddress = "error@example.test";
+            settings.CustomerReplyToAddress = "support@example.test";
+        }
         var transport = new SmtpEmailTransport(Options.Create(settings));
         var id = Guid.NewGuid();
-        await transport.SendAsync(id, new(["first@example.test", "second@example.test"], "Local fixture only", "Fixed incident reference: fixture"), cancellation.Token);
+        await transport.SendAsync(id, new(["first@example.test", "second@example.test"], "Local fixture only", "Fixed incident reference: fixture")
+            { IsIncident = incident }, cancellation.Token);
         await smtp;
         Assert.Equal(2, recipients.Count);
         using var bytes = new MemoryStream(Encoding.UTF8.GetBytes(data.ToString())); using var message = await MimeMessage.LoadAsync(bytes, cancellation.Token);
         Assert.Equal("Local fixture only", message.Subject); Assert.Equal("Fixed incident reference: fixture", message.TextBody!.Trim());
         Assert.Equal(id.ToString("N") + "@example.test", message.MessageId);
+        Assert.Equal(expectedSender, Assert.Single(message.From.Mailboxes).Address);
+        Assert.Contains("<" + expectedSender + ">", envelopeSender);
+        if (expectedReplyTo is null) Assert.Empty(message.ReplyTo);
+        else Assert.Equal(expectedReplyTo, Assert.Single(message.ReplyTo.Mailboxes).Address);
         Assert.DoesNotContain("first@example.test", data.ToString()); Assert.DoesNotContain("second@example.test", data.ToString());
+    }
+
+    [Theory]
+    [InlineData("", "", true)]
+    [InlineData("error@example.test", "support@example.test", true)]
+    [InlineData("invalid", "support@example.test", false)]
+    [InlineData("error@example.test", "invalid", false)]
+    [InlineData("error@example.test\r\nBcc: victim@example.test", "", false)]
+    [InlineData("", "support@example.test\r\nBcc: victim@example.test", false)]
+    public void Optional_sender_and_reply_to_addresses_are_validated(string incidentSender, string replyTo, bool valid)
+    {
+        var settings = Settings(); settings.IncidentFromAddress = incidentSender; settings.CustomerReplyToAddress = replyTo;
+        Assert.Equal(valid, SmtpEmailTransport.Valid(settings, development: true));
     }
 
     [Fact]

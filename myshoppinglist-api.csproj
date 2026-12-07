@@ -4,6 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>myshoppinglist_api</RootNamespace>
+    <UserSecretsId>6d8e8d55-bb10-4558-9393-317b2d13d432</UserSecretsId>
   </PropertyGroup>
   <ItemGroup>
     <!-- Local credentials/configuration may be used for development, never published. -->

@@ -55,6 +55,62 @@ Production email/recovery refuses startup without a persistent Data Protection d
 
 Review migration/runtime grants on the two new tables. Select a verified sender and provider, configure the sender's required DNS protections, and verify acceptance, actual inbox delivery, failure/retry and recovery with approved addresses before activation. `sent` means SMTP accepted the message, not proof of inbox delivery.
 
+## Brevo preparation (28 November 2026)
+
+The checked-in SMTP settings now target Brevo using `smtp-relay.brevo.com`, port `587` and mandatory STARTTLS (`ImplicitTls=false`, `AllowLoopbackWithoutTls=false`). Delivery remains disabled and credentials remain blank in tracked configuration. This preparation does not activate password recovery, incident delivery or the independent probe. No Brevo account configuration or external delivery has been verified.
+
+Sender settings use the existing transport and outbox:
+
+| Setting | Configured value | Purpose |
+| --- | --- | --- |
+| `EmailDelivery:FromAddress` | `noreply@myshoppinglist.win` | Customer account emails and fallback sender |
+| `EmailDelivery:CustomerReplyToAddress` | `support@myshoppinglist.win` | Reply-To for customer emails |
+| `EmailDelivery:IncidentFromAddress` | `error@myshoppinglist.win` | Administrator incident opening/recovery reports |
+| `Operations:IncidentRecipients` | `["admin@myshoppinglist.win"]` | Administrator incident recipients |
+
+Only outbox messages linked to an existing administrator alert-delivery record use the incident sender. Customer security notices use the customer sender, even though they share the `security_alert` kind. This classification is resolved from database metadata at delivery, rather than saved payload flags or recipient addresses; existing queued messages need no migration. Blank optional incident-sender/Reply-To settings preserve single-sender configurations. Enabled delivery validates both optional addresses. Administrator reports have no customer Reply-To header. Existing incident grouping, cooldowns and critical-severity rules remain; this does not send an email for every individual exception. `Operations:Enabled=false` and `Operations:SimulateDelivery=true` remain unchanged.
+
+The owner reports domain authentication and Cloudflare forwarding for `admin@`/`support@` are complete; these have not been independently checked. Verify both outgoing sender addresses in Brevo before live testing. Development credentials can be stored using .NET User Secrets for this project's `UserSecretsId`; Production should use its host's private environment/secret configuration and a separate Brevo SMTP key. User Secrets are stored outside Git as plaintext JSON and are loaded automatically only in Development. Local JSON or environment overrides can supersede User Secrets in this application; check effective configuration without displaying secret values.
+
+### Prepare the Brevo account
+
+1. Choose the sender email address and domain. In Brevo's sender/domain settings, add the domain and publish the exact authentication DNS records Brevo supplies through your DNS provider. Wait for Brevo to confirm authentication; do not invent or copy DNS values from another account.
+2. Add and verify the transactional sender. The application's `FromAddress` must match the verified sender address. The existing application generates its own email subjects and bodies, so a Brevo template is not required for this SMTP integration.
+3. Open [Settings > SMTP & API > SMTP](https://app.brevo.com/settings/keys/smtp). Copy the displayed SMTP login; it can differ from the account login and sender address.
+4. When ready to configure credentials, generate a standard SMTP key named for this application/environment (for example, `MyShoppingList-development`). Store the full key in a password manager immediately. Use this SMTP key as the password, rather than an API key or the Brevo account password. Complete any identity verification in Brevo itself.
+5. Check that transactional sending is active in the account and review its current free-plan sending allowance before activation. Brevo may require account activation or approval of a new sending IP. Keys can be deactivated after 90 days without a successful send, so a key prepared now may need reactivation or replacement before future use.
+
+### Supply private runtime configuration
+
+Use the API host's private environment/secret configuration, keeping the actual values out of tracked files, chat, screenshots and shell history. The .NET environment variable names are:
+
+| Variable | Value |
+| --- | --- |
+| `EmailDelivery__FromAddress` | Verified customer sender; defaults to `noreply@myshoppinglist.win` |
+| `EmailDelivery__IncidentFromAddress` | Verified incident sender; defaults to `error@myshoppinglist.win` |
+| `EmailDelivery__CustomerReplyToAddress` | Customer support mailbox; defaults to `support@myshoppinglist.win` |
+| `EmailDelivery__Username` | SMTP login shown by Brevo |
+| `EmailDelivery__Password` | Full Brevo SMTP key |
+| `EmailDelivery__Enabled` | `false` during preparation |
+
+The application reads these through its existing .NET configuration; no additional SDK or provider service is needed. Set variables on the process/service that actually runs the API. Environment overrides take precedence over checked-in settings; inspect existing deployment overrides before activation without printing secrets.
+
+### Future activation and verification
+
+After the owner authorizes live delivery, confirm the database schema and protected Data Protection configuration described above, review pending outbox messages, and select an approved test recipient before setting `EmailDelivery__Enabled=true` and restarting the API through its normal host. Enabling delivery starts the outbox worker and may process existing pending messages; it also makes existing account email workflows available where their origin prerequisites are met.
+
+Enable password recovery separately only after setting the correct `AccountRecovery__WebsiteOrigin` and verifying the intended workflow. Keep incident simulation enabled until live incident notifications are authorized. The independent Python monitor uses its separate `MYSHOPPINGLIST_SMTP_*` configuration and is not configured by these API settings.
+
+Verify a controlled message in Brevo's transactional logs and in the recipient's actual inbox, then verify the relevant account journey and failure/retry behavior. Record actual results and limits; SMTP acceptance alone is not evidence of inbox delivery. No external test message was sent during preparation.
+
+Provider references: [Brevo SMTP setup](https://help.brevo.com/hc/en-us/articles/7924908994450-Send-transactional-emails-using-Brevo-SMTP), [SMTP key management](https://help.brevo.com/hc/en-us/articles/7959631848850-Create-and-manage-your-SMTP-keys) and [SMTP troubleshooting/activation](https://help.brevo.com/hc/en-us/articles/115000188150-Troubleshooting-Issues-with-Brevo-SMTP).
+
+### Sender routing verification (28 November 2026)
+
+Final focused regression: **39 passed, 0 failed, 0 skipped**. Filter: `FullyQualifiedName~EmailDeliveryTests|FullyQualifiedName~EmailConfigurationTests|FullyQualifiedName~EmailOutboxTests|FullyQualifiedName~AccountSecurityTests|FullyQualifiedName~OperationsTests`, using `dotnet test tests/myshoppinglist-api.Tests/myshoppinglist-api.Tests.csproj --no-restore -p:OutputPath=bin/CodexBrevoSenders/ --nologo --verbosity minimal`. Compilation succeeded without reported warnings. The initial run without a test database passed 18 and skipped 21; the final run supplied a fresh disposable loopback PostgreSQL cluster, isolated test schemas and a temporary profile so personal SMTP secrets were not loaded. The disposable server was stopped afterward. No application database migration or live email activation occurred.
+
+Local SMTP fixtures verified sender headers and envelope addresses for customer/incident and single-sender fallback configurations, customer Reply-To, private multiple recipients, invalid-address/header-injection rejection and mandatory STARTTLS refusal. Relational tests verified customer security notices cannot select the incident sender through payload flags, incident opening/recovery classification across retry, and existing account recovery/incident regressions. Fixtures do not verify Brevo credentials, actual sender approval, Cloudflare forwarding, live inbox delivery or a deployed customer journey. The independent monitor remains a separate configuration and was not changed.
+
 ## Durable delivery, privacy and incidents
 
 The shared PostgreSQL outbox encrypts recipients/content with Data Protection. Only fixed message kinds are accepted. Claim leases are committed before network calls; SMTP does not hold customer locks. Multiple workers use `FOR UPDATE SKIP LOCKED`, claim tokens, bounded attempts/timeouts and delayed retries. Successful/terminal jobs clear encrypted payloads. Completed metadata is retained for seven days while the email worker is enabled. Disabling the worker pauses its maintenance; review retained pending jobs when turning delivery off.

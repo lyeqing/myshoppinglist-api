@@ -337,7 +337,7 @@ public sealed class WebsitePriceVerificationTests
     {
         o.Enabled = true; o.Host = "127.0.0.1"; o.Port = 2525; o.ImplicitTls = false;
         o.Username = ""; o.Password = ""; o.FromAddress = "fixture@example.test";
-        o.AllowLoopbackWithoutTls = true;
+        o.IncidentFromAddress = ""; o.CustomerReplyToAddress = ""; o.AllowLoopbackWithoutTls = true;
     });
 
     [PostgreSqlFact]

@@ -7,7 +7,12 @@ using myshoppinglist_api.Configuration;
 
 namespace myshoppinglist_api.Services;
 
-public sealed record OutboundEmail(string[] Recipients, string Subject, string Body);
+public sealed record OutboundEmail(string[] Recipients, string Subject, string Body)
+{
+    // Resolved from the linked incident record at delivery time, never from saved payloads.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsIncident { get; init; }
+}
 public interface IEmailTransport
 {
     Task SendAsync(Guid messageId, OutboundEmail email, CancellationToken ct);
@@ -22,8 +27,11 @@ public sealed class SmtpEmailTransport(IOptions<EmailDeliveryOptions> options) :
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
         using var message = new MimeMessage();
-        var sender = MailboxAddress.Parse(settings.FromAddress);
+        var sender = MailboxAddress.Parse(email.IsIncident && settings.IncidentFromAddress.Length > 0
+            ? settings.IncidentFromAddress : settings.FromAddress);
         message.From.Add(sender);
+        if (!email.IsIncident && settings.CustomerReplyToAddress.Length > 0)
+            message.ReplyTo.Add(MailboxAddress.Parse(settings.CustomerReplyToAddress));
         message.MessageId = messageId.ToString("N") + "@" + sender.Domain;
         message.Subject = email.Subject;
         foreach (var recipient in email.Recipients)
@@ -44,6 +52,8 @@ public sealed class SmtpEmailTransport(IOptions<EmailDeliveryOptions> options) :
         bool Address(string value) => AccountAuthService.NormaliseEmail(value) is not null;
         return !o.Enabled || o.Host.Length is > 0 and <= 253 && !o.Host.Any(char.IsWhiteSpace)
             && Uri.CheckHostName(o.Host) != UriHostNameType.Unknown && Address(o.FromAddress)
+            && (o.IncidentFromAddress.Length == 0 || Address(o.IncidentFromAddress))
+            && (o.CustomerReplyToAddress.Length == 0 || Address(o.CustomerReplyToAddress))
             && o.Port is >= 1 and <= 65535 && o.TimeoutSeconds is >= 1 and <= 30 && o.MaximumAttempts is >= 1 and <= 5
             && (o.Username.Length == 0 && o.Password.Length == 0 || o.Username.Length is > 0 and <= 320 && o.Password.Length is > 0 and <= 4096)
             && (!o.AllowLoopbackWithoutTls || development && IPAddress.TryParse(o.Host, out var ip) && IPAddress.IsLoopback(ip)
