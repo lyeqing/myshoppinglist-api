@@ -136,6 +136,7 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
         var mappings = await db.ShopProducts.AsNoTracking().Include(m => m.Shop)
             .Where(m => ids.Contains(m.ProductId) && m.IsActive && m.Shop.IsActive && allowed.Contains(m.ShopId)
                 && m.UserAccountId == m.Product.UserAccountId && (m.UserAccountId == null || m.UserAccountId == accountId)).ToArrayAsync(token);
+        var researchReports = await ResearchService.ReadSelectedReportsAsync(db, accountId, ids, token);
         var mappingIds = mappings.Select(m => m.Id).ToArray();
         var prices = await db.ShopProductPrices.AsNoTracking()
             .Where(p => mappingIds.Contains(p.ShopProductId) && p.ShopLocationId == null
@@ -170,7 +171,8 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
                     offer, status == "Fresh" ? PromotionCalculationService.Calculate(price!.Price, item.Quantity, offer) : null,
                     PriceObservationContextService.From(price, mapping.Shop.Code));
             }).OrderBy(p => p.ShopName).ToArray(), item.Product.UserAccountId is null ? comparisons.GetValueOrDefault(item.Id) : null,
-                alternatives.GetValueOrDefault(item.ProductId, []), brandAlternatives.GetValueOrDefault(item.ProductId, []), PersonalComparison: personalComparisons.GetValueOrDefault(item.Id))).ToArray();
+                alternatives.GetValueOrDefault(item.ProductId, []), brandAlternatives.GetValueOrDefault(item.ProductId, []), PersonalComparison: personalComparisons.GetValueOrDefault(item.Id),
+                ResearchReports: researchReports.GetValueOrDefault(item.ProductId, []))).ToArray();
         var substitutions = await new ShoppingListSubstitutionService(db, clock).ReadAsync(accountId, listId, items, brandAlternatives, token);
         rows = rows.Select(row => ShoppingListSubstitutionService.Apply(row, substitutions.GetValueOrDefault(row.Item.Id, []))).ToArray();
         if (!Accessible(list?.UserAccount, list, accountId)) return null;

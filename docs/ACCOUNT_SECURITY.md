@@ -143,3 +143,9 @@ python tools/operations/uptime_probe.py --base-url https://api.example.test --st
 Independent placement, scheduling, protected SQLite storage, actual provider credentials and external delivery remain deployment responsibilities. No monitor/scheduler was installed and no external message was sent here.
 
 Design references: [OWASP forgot-password guidance](https://cheatsheetseries.owasp.org/cheatsheets/Forgot_Password_Cheat_Sheet.html) and [MailKit mandatory STARTTLS behavior](https://mimekit.net/docs/html/M_MailKit_Net_Smtp_SmtpClient_ConnectAsync_2.htm).
+
+## Administrator sign-in and tab synchronisation
+
+Administrator routes retain server-side authorization and distinguish signed-out, forbidden and unavailable checks. The access screen reuses the email/password form directly on the requested route; a signed-in non-administrator can explicitly sign out and use another account. Signing in never grants an administrator role, and an unavailable authorization service is not treated as a permission grant.
+
+Successful authentication and logout notify other same-origin tabs using an opaque random notification value, never credentials or account data. Receiving tabs clear/remount private views and refresh server authorization; storage, broadcast and focus handling avoid notification loops. Existing request generation/abort protections still fence late responses. No administrator allowlist, OAuth grant, recovery activation or live account permission is changed by this fix.
