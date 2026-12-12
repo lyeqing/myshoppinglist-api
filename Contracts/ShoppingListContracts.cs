@@ -24,16 +24,20 @@ public sealed record ShoppingListQuantityPrice(int Quantity, decimal Total, deci
     decimal Savings, int AppliedBundles, int RemainingQuantity);
 public sealed record ShoppingListPrice(long ShopId, string ShopName, decimal? Price, bool IncludedInTotal,
     string Status, string? ProductUrl, DateTime? CheckedDate, string? SpecialDescription,
-    string? RefreshStatus = null, ShoppingListMultibuy? Multibuy = null, ShoppingListQuantityPrice? QuantityPrice = null, PriceObservationContext? Observation = null, ShoppingListSubstitutionChoice? Substitution = null);
+    string? RefreshStatus = null, ShoppingListMultibuy? Multibuy = null, ShoppingListQuantityPrice? QuantityPrice = null, PriceObservationContext? Observation = null, ShoppingListSubstitutionChoice? Substitution = null,
+    string? RetailerProductName = null);
 public sealed record ShoppingListComparison(long JobId, string Status, string? ErrorCode, DateTime? RetryAfter,
     bool CanRetry, ShoppingListRetailerCheck[] Retailers);
 public sealed record ShoppingListRetailerCheck(string Name, string Status, string? ErrorCode);
 // Display-only private AI evidence; never an eligible price observation.
 public sealed record ShoppingListResearchReport(Guid CandidateId, Guid ResearchJobId, string Retailer,
     string SourceUrl, decimal? ReportedPrice, string Currency, DateTimeOffset ReportedAt, DateTime SubmittedAt,
-    string PriceScope, string? LocationId, string Match, string Evidence, decimal? UnitPrice, string? UnitBasis);
+    string PriceScope, string? LocationId, string Match, string Evidence, decimal? UnitPrice, string? UnitBasis,
+    string? ResearchQuery = null, string? ProductName = null, string? PackLabel = null, string? LocationName = null);
+public sealed record ShoppingListResearchGroup(Guid Id, string Query);
 public sealed record ShoppingListPlanningItem(ShoppingListItemResponse Item, ShoppingListPrice[] Prices,
-    ShoppingListComparison? Comparison = null, PackAlternative[]? PackAlternatives = null, BrandAlternative[]? BrandAlternatives = null, ShoppingListSubstitutionChoice[]? Substitutions = null, PersonalComparisonResponse? PersonalComparison = null, ShoppingListResearchReport[]? ResearchReports = null);
+    ShoppingListComparison? Comparison = null, PackAlternative[]? PackAlternatives = null, BrandAlternative[]? BrandAlternatives = null, ShoppingListSubstitutionChoice[]? Substitutions = null, PersonalComparisonResponse? PersonalComparison = null, ShoppingListResearchReport[]? ResearchReports = null,
+    ShoppingListResearchGroup? ResearchGroup = null);
 public sealed record ShoppingListMissingItem(long ItemId, string Name, string Reason);
 public sealed record ShoppingListBasket(long? ShopId, string Name, decimal Subtotal, int PricedCount,
     ShoppingListMissingItem[] MissingItems, int NeedsChoiceCount = 0, int SubstitutionCount = 0);
