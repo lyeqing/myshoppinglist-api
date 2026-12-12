@@ -283,3 +283,9 @@ Test command for the separate browser journey: start an owned API at `127.0.0.1:
 API tests exercise the real OAuth endpoints and official MCP client, scopes, account isolation, expiry/renewal/revocation, configuration validation, source privacy and PostgreSQL-enforced read-only queries. `playwright.ai.config.ts` runs a separate real API/database/browser journey; the usual mock API suite is not used as evidence for this flow. It owns port 3001, an API on 5392 and a generated test schema; it must not run against production. See the audit/work plan for actual results and outstanding checks.
 
 Setting `AiIntegration:Enabled=false` removes OAuth/MCP connection routes without disabling existing account/list functionality. The account current-list API and selection data remain. Do not downgrade or delete authorization tables containing real grants as a routine feature rollback. The checked-in migration is additive; it has not been approved for production deployment.
+
+## Selected AI reports on shopping lists
+
+Shopping-list planning responses now expose account-owned selected research in a separate researchReports field. Only accepted, selected reports matching an active private product/retailer URL are included; the latest submitted selected report per source is displayed. Unselected reports and another account’s evidence are excluded. Existing reports and receipts are read in place; no migration, backfill or live-data deletion is required.
+
+The website labels reported prices and unit costs as unverified and excludes them from definitive totals. An AI report timestamp is not an independently verified retailer observation date; source evidence retains cached/search-snippet age, identity ambiguity and unknown location. Verified observations retain priority. Research text is rendered as text, never interpreted as instructions or HTML. This display change does not change OAuth scopes, MCP writes or retailer verification policy.

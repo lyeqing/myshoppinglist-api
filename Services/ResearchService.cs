@@ -135,6 +135,39 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
         }).ToArray(), issues.Select(i => new ResearchIssueView(i.Id, i.Retailer, i.Code, i.Detail, i.Status, i.Revision, i.Resolution, i.Target)).ToArray());
     }
 
+    // Read selected reports in one account-scoped batch. Keep this separate from ShopProductPrices.
+    public static async Task<Dictionary<long, ShoppingListResearchReport[]>> ReadSelectedReportsAsync(
+        MyShoppingListDbContext db, long account, long[] productIds, CancellationToken ct)
+    {
+        if (productIds.Length == 0) return [];
+        var selected = await (from candidate in db.ResearchCandidates.AsNoTracking()
+            join job in db.ResearchJobs.AsNoTracking() on candidate.ResearchJobId equals job.Id
+            join product in db.Products.AsNoTracking() on candidate.SelectedProductId equals (long?)product.Id
+            where candidate.UserAccountId == account && job.UserAccountId == account
+                && product.UserAccountId == account && !product.IsDeleted
+                && productIds.Contains(product.Id) && candidate.Validation == "AcceptedUnverified"
+            orderby job.CreatedAt descending, candidate.Id descending
+            select new { Candidate = candidate, job.CreatedAt, ProductId = product.Id }).ToArrayAsync(ct);
+        var allowed = ShoppingPreferencesService.AllowedShops(db, account).Select(shop => shop.Id);
+        var mappings = await db.ShopProducts.AsNoTracking().Where(mapping => productIds.Contains(mapping.ProductId)
+            && mapping.UserAccountId == account && mapping.IsActive && mapping.Shop.IsActive && allowed.Contains(mapping.ShopId))
+            .Select(mapping => new { mapping.ProductId, mapping.ProductUrl, Retailer = mapping.Shop.Code }).ToArrayAsync(ct);
+        return selected.Select(row => new { row.Candidate, row.CreatedAt, row.ProductId,
+                Report = JsonSerializer.Deserialize<ResearchCandidateInput>(row.Candidate.ReportJson, Json)! })
+            .Where(row => mappings.Any(mapping => mapping.ProductId == row.ProductId
+                && mapping.Retailer == row.Report.Retailer && mapping.ProductUrl == row.Report.Url))
+            .GroupBy(row => row.ProductId).ToDictionary(group => group.Key, group => group
+                .DistinctBy(row => row.Report.Url)
+                .Select(row => {
+                    var unit = ResearchEvidenceValidator.UnitPrice(row.Report);
+                    return new ShoppingListResearchReport(row.Candidate.Id, row.Candidate.ResearchJobId,
+                        row.Report.Retailer, row.Report.Url, row.Report.Price, row.Report.Currency,
+                        row.Report.ObservedAt, row.CreatedAt, row.Report.PriceScope,
+                        row.Report.ShopLocationId?.ToString(CultureInfo.InvariantCulture), row.Report.Match,
+                        row.Report.Evidence, unit.Value, unit.Basis);
+                }).ToArray());
+    }
+
     public Task<McpMutationResult> SelectAsync(long account, ResearchSelection request, CancellationToken ct) =>
         commands.ExecuteAsync(account, request.RequestId, "select_research_candidate", request, async () =>
         {

@@ -202,6 +202,53 @@ public sealed class ResearchTests
     }
 
     [PostgreSqlFact]
+    public async Task Selected_reports_are_private_display_metadata_and_never_prices_or_totals()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var owner = app.Client(); using var other = app.Client();
+        var session = await Register(owner); await Register(other);
+        var submission = Submission();
+        var receipt = await Post<McpMutationResult>(owner, "/api/research", submission);
+        var review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{receipt.ResearchJobId}"))!;
+        var candidate = Assert.Single(review.Candidates);
+        await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), candidate.Id, session.ShoppingListId!.Value, 2));
+        var path = $"/api/shopping-lists/{session.ShoppingListId}/plan";
+        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        var row = Assert.Single(plan.Items);
+        var report = Assert.Single(row.ResearchReports!);
+        Assert.Equal(candidate.Id, report.CandidateId); Assert.Equal(review.Id, report.ResearchJobId);
+        Assert.Equal(10, report.ReportedPrice); Assert.Equal("AUD", report.Currency);
+        Assert.Equal(submission.Candidates[0].Evidence, report.Evidence);
+        Assert.Equal(submission.Candidates[0].ObservedAt, report.ReportedAt);
+        Assert.Equal(submission.Candidates[0].Url, report.SourceUrl);
+        Assert.Equal("Unknown", report.PriceScope); Assert.Equal("uncertain", report.Match);
+        Assert.Equal(0, plan.Lowest.Subtotal); Assert.Equal(0, plan.Lowest.PricedCount);
+        Assert.Single(plan.Lowest.MissingItems); Assert.All(row.Prices, price => Assert.False(price.IncludedInTotal));
+        Assert.All(row.Prices, price => Assert.Null(price.Price));
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync(path)).StatusCode);
+        var updated = row.Item.UpdatedDate;
+        app.Clock.Now += TimeSpan.FromMinutes(1);
+        var newer = submission with { RequestId = Guid.NewGuid(), Candidates = [submission.Candidates[0] with {
+            Price = 12, ObservedAt = submission.Candidates[0].ObservedAt.AddDays(-3), Evidence = "New report with older source evidence, still unverified." }] };
+        receipt = await Post<McpMutationResult>(owner, "/api/research", newer);
+        review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{receipt.ResearchJobId}"))!;
+        await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), review.Candidates.Single().Id, session.ShoppingListId.Value, 9));
+        // An unselected later report must not replace the customer's selected evidence.
+        await Post<McpMutationResult>(owner, "/api/research", newer with { RequestId = Guid.NewGuid(), Candidates = [newer.Candidates[0] with { Price = 99 }] });
+        plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        row = Assert.Single(plan.Items); report = Assert.Single(row.ResearchReports!);
+        Assert.Equal(12, report.ReportedPrice); Assert.Equal(newer.Candidates[0].ObservedAt, report.ReportedAt);
+        Assert.Equal(2, row.Item.Quantity); Assert.Equal(updated, row.Item.UpdatedDate);
+        Assert.Equal(0, plan.Lowest.PricedCount);
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        Assert.Empty(await db.ShopProductPrices.ToArrayAsync()); Assert.Empty(await db.ShopProductPriceHistory.ToArrayAsync());
+        await db.ShopProducts.ExecuteUpdateAsync(set => set.SetProperty(mapping => mapping.IsActive, false));
+        Assert.Empty(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!);
+    }
+
+    [PostgreSqlFact]
     public async Task No_price_results_do_not_create_products_and_missing_browser_header_is_rejected()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
