@@ -169,10 +169,12 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
                     price is { Currency: "AUD", Price: >= 0 } ? price.Price : null, status == "Fresh", status,
                     mapping.ProductUrl, price?.CheckedDate, price?.SpecialDescription, refreshStatus,
                     offer, status == "Fresh" ? PromotionCalculationService.Calculate(price!.Price, item.Quantity, offer) : null,
-                    PriceObservationContextService.From(price, mapping.Shop.Code));
+                    PriceObservationContextService.From(price, mapping.Shop.Code), RetailerProductName: mapping.NameAtShop);
             }).OrderBy(p => p.ShopName).ToArray(), item.Product.UserAccountId is null ? comparisons.GetValueOrDefault(item.Id) : null,
                 alternatives.GetValueOrDefault(item.ProductId, []), brandAlternatives.GetValueOrDefault(item.ProductId, []), PersonalComparison: personalComparisons.GetValueOrDefault(item.Id),
-                ResearchReports: researchReports.GetValueOrDefault(item.ProductId, []))).ToArray();
+                ResearchReports: researchReports.GetValueOrDefault(item.ProductId, []),
+                ResearchGroup: researchReports.GetValueOrDefault(item.ProductId, []).FirstOrDefault() is { ResearchQuery: { } query } report
+                    ? new ShoppingListResearchGroup(report.ResearchJobId, query) : null)).ToArray();
         var substitutions = await new ShoppingListSubstitutionService(db, clock).ReadAsync(accountId, listId, items, brandAlternatives, token);
         rows = rows.Select(row => ShoppingListSubstitutionService.Apply(row, substitutions.GetValueOrDefault(row.Item.Id, []))).ToArray();
         if (!Accessible(list?.UserAccount, list, accountId)) return null;

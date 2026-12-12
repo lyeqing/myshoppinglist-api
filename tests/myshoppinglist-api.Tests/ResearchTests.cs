@@ -218,6 +218,11 @@ public sealed class ResearchTests
         var row = Assert.Single(plan.Items);
         var report = Assert.Single(row.ResearchReports!);
         Assert.Equal(candidate.Id, report.CandidateId); Assert.Equal(review.Id, report.ResearchJobId);
+        Assert.Equal(new ShoppingListResearchGroup(review.Id, submission.Query), row.ResearchGroup);
+        Assert.Equal(submission.Query, report.ResearchQuery);
+        Assert.Equal(submission.Candidates[0].Identity.Name, report.ProductName);
+        Assert.Equal("12 units per package", report.PackLabel);
+        Assert.Null(report.LocationName);
         Assert.Equal(10, report.ReportedPrice); Assert.Equal("AUD", report.Currency);
         Assert.Equal(submission.Candidates[0].Evidence, report.Evidence);
         Assert.Equal(submission.Candidates[0].ObservedAt, report.ReportedAt);
@@ -238,6 +243,7 @@ public sealed class ResearchTests
         await Post<McpMutationResult>(owner, "/api/research", newer with { RequestId = Guid.NewGuid(), Candidates = [newer.Candidates[0] with { Price = 99 }] });
         plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
         row = Assert.Single(plan.Items); report = Assert.Single(row.ResearchReports!);
+        Assert.Equal(review.Id, row.ResearchGroup!.Id);
         Assert.Equal(12, report.ReportedPrice); Assert.Equal(newer.Candidates[0].ObservedAt, report.ReportedAt);
         Assert.Equal(2, row.Item.Quantity); Assert.Equal(updated, row.Item.UpdatedDate);
         Assert.Equal(0, plan.Lowest.PricedCount);
@@ -245,7 +251,35 @@ public sealed class ResearchTests
         var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
         Assert.Empty(await db.ShopProductPrices.ToArrayAsync()); Assert.Empty(await db.ShopProductPriceHistory.ToArrayAsync());
         await db.ShopProducts.ExecuteUpdateAsync(set => set.SetProperty(mapping => mapping.IsActive, false));
-        Assert.Empty(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!);
+        var inactive = Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items);
+        Assert.Empty(inactive.ResearchReports!); Assert.Null(inactive.ResearchGroup);
+    }
+
+    [PostgreSqlFact]
+    public async Task Report_locations_use_active_same_retailer_names_without_verifying_the_report()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory(); using var owner = app.Client();
+        var session = await Register(owner);
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        var shop = await db.Shops.SingleAsync(s => s.Code == "coles");
+        var location = new ShopLocation { ShopId = shop.Id, Name = "Marion", IsActive = true };
+        db.Add(location); await db.SaveChangesAsync();
+        var request = Submission();
+        request = request with { Candidates = [request.Candidates[0] with { ShopLocationId = location.Id, PriceScope = "StoreSpecific" }] };
+        var receipt = await Post<McpMutationResult>(owner, "/api/research", request);
+        var review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{receipt.ResearchJobId}"))!;
+        await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), review.Candidates.Single().Id, session.ShoppingListId!.Value, 1));
+        var path = $"/api/shopping-lists/{session.ShoppingListId}/plan";
+        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        Assert.Equal("Marion", Assert.Single(Assert.Single(plan.Items).ResearchReports!).LocationName);
+        Assert.Equal(0, plan.Lowest.PricedCount);
+        location.ShopId = (await db.Shops.SingleAsync(s => s.Code == "woolworths")).Id;
+        await db.SaveChangesAsync();
+        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!).LocationName);
+        location.ShopId = shop.Id; location.IsActive = false; await db.SaveChangesAsync();
+        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!).LocationName);
     }
 
     [PostgreSqlFact]

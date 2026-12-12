@@ -286,6 +286,8 @@ Setting `AiIntegration:Enabled=false` removes OAuth/MCP connection routes withou
 
 ## Selected AI reports on shopping lists
 
+The planning response also supplies the selected report's original research query, retailer product name, pack label and an active same-retailer location name when one can be resolved. The latest selected report determines an item's display group. Request grouping is navigation only: different brands and sizes remain distinct saved items with independent quantities and notes. A named reported location does not verify an AI price; preferred branches never fill unknown evidence locations. Existing research is read in place, without a migration or rewriting receipts.
+
 Shopping-list planning responses now expose account-owned selected research in a separate researchReports field. Only accepted, selected reports matching an active private product/retailer URL are included; the latest submitted selected report per source is displayed. Unselected reports and another account’s evidence are excluded. Existing reports and receipts are read in place; no migration, backfill or live-data deletion is required.
 
 The website labels reported prices and unit costs as unverified and excludes them from definitive totals. An AI report timestamp is not an independently verified retailer observation date; source evidence retains cached/search-snippet age, identity ambiguity and unknown location. Verified observations retain priority. Research text is rendered as text, never interpreted as instructions or HTML. This display change does not change OAuth scopes, MCP writes or retailer verification policy.

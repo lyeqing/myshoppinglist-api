@@ -147,15 +147,21 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                 && product.UserAccountId == account && !product.IsDeleted
                 && productIds.Contains(product.Id) && candidate.Validation == "AcceptedUnverified"
             orderby job.CreatedAt descending, candidate.Id descending
-            select new { Candidate = candidate, job.CreatedAt, ProductId = product.Id }).ToArrayAsync(ct);
+            select new { Candidate = candidate, job.CreatedAt, job.Query, ProductId = product.Id }).ToArrayAsync(ct);
         var allowed = ShoppingPreferencesService.AllowedShops(db, account).Select(shop => shop.Id);
         var mappings = await db.ShopProducts.AsNoTracking().Where(mapping => productIds.Contains(mapping.ProductId)
             && mapping.UserAccountId == account && mapping.IsActive && mapping.Shop.IsActive && allowed.Contains(mapping.ShopId))
             .Select(mapping => new { mapping.ProductId, mapping.ProductUrl, Retailer = mapping.Shop.Code }).ToArrayAsync(ct);
-        return selected.Select(row => new { row.Candidate, row.CreatedAt, row.ProductId,
+        var reports = selected.Select(row => new { row.Candidate, row.CreatedAt, row.Query, row.ProductId,
                 Report = JsonSerializer.Deserialize<ResearchCandidateInput>(row.Candidate.ReportJson, Json)! })
             .Where(row => mappings.Any(mapping => mapping.ProductId == row.ProductId
-                && mapping.Retailer == row.Report.Retailer && mapping.ProductUrl == row.Report.Url))
+                && mapping.Retailer == row.Report.Retailer && mapping.ProductUrl == row.Report.Url)).ToArray();
+        var locationIds = reports.Where(row => row.Report.ShopLocationId.HasValue)
+            .Select(row => row.Report.ShopLocationId!.Value).Distinct().ToArray();
+        var locations = await db.ShopLocations.AsNoTracking()
+            .Where(location => locationIds.Contains(location.Id) && location.IsActive && location.Shop.IsActive)
+            .Select(location => new { location.Id, location.Name, Retailer = location.Shop.Code }).ToArrayAsync(ct);
+        return reports
             .GroupBy(row => row.ProductId).ToDictionary(group => group.Key, group => group
                 .DistinctBy(row => row.Report.Url)
                 .Select(row => {
@@ -164,7 +170,12 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                         row.Report.Retailer, row.Report.Url, row.Report.Price, row.Report.Currency,
                         row.Report.ObservedAt, row.CreatedAt, row.Report.PriceScope,
                         row.Report.ShopLocationId?.ToString(CultureInfo.InvariantCulture), row.Report.Match,
-                        row.Report.Evidence, unit.Value, unit.Basis);
+                        row.Report.Evidence, unit.Value, unit.Basis, row.Query, row.Report.Identity.Name,
+                        row.Report.Identity.PackSize is { } size && row.Report.Identity.PackUnit is { } packUnit
+                            ? $"{(row.Report.Identity.PackQuantity is > 1 ? row.Report.Identity.PackQuantity + " × " : "")}{size.ToString("0.####", CultureInfo.InvariantCulture)} {packUnit}"
+                            : row.Report.Identity.PackQuantity is { } count ? $"{count} units per package" : null,
+                        locations.FirstOrDefault(location => location.Id == row.Report.ShopLocationId
+                            && location.Retailer == row.Report.Retailer)?.Name);
                 }).ToArray());
     }
 

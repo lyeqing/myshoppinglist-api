@@ -10,6 +10,22 @@ namespace myshoppinglist_api.Tests;
 public class ShoppingListServiceTests
 {
     [PostgreSqlFact]
+    public async Task Plan_exposes_retailer_product_names_without_creating_a_research_group()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var f = await ListFixture.CreateAsync();
+        await RegisterFixtureAsync(f, false);
+        var item = await f.ItemAsync();
+        await f.Scope.Db.ShopProducts.Where(m => m.ProductId == item.Product.Id)
+            .ExecuteUpdateAsync(set => set.SetProperty(m => m.NameAtShop, "Retailer-specific product name"));
+        var plan = (await f.Service.PlanAsync(f.Scope.UserId, f.Scope.ListId, default))!;
+        var row = Assert.Single(plan.Items);
+        Assert.Null(row.ResearchGroup);
+        Assert.NotEmpty(row.Prices);
+        Assert.All(row.Prices, price => Assert.Equal("Retailer-specific product name", price.RetailerProductName));
+        Assert.Equal(item.Quantity, row.Item.Quantity);
+    }
+    [PostgreSqlFact]
     public async Task ProductLibrary_essentials_seed_manual_and_automatic_lists_once_at_quantity_one()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
