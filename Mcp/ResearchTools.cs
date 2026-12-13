@@ -34,11 +34,12 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
                 enabled = !settings.CompareOnlyPreferredShops || settings.Shops.Any(p => p.ShopId == s.Id && p.IsEnabled), s.CapabilityStatus }),
             branches = settings.Branches.Select(b => new { id = b.Location.Id.ToString(CultureInfo.InvariantCulture),
                 retailerId = b.Location.ShopId.ToString(CultureInfo.InvariantCulture), b.Location.Name, b.IsAvailable }),
+            priceRefresh = new { automatic = settings.AutoRefreshAiPrices, when = "during_shopping_conversations", requires = new[] { "research.read", "research.write", "lists.read" }, instruction = settings.AutoRefreshAiPrices ? "Refresh due prices for the requested list when browsing is available; provider approvals still apply." : "Ask before researching and saving price refreshes. The user can opt in once in website Settings." },
             capabilities = new { activeListLimit = management.Limit, extensionRequiredForResearch = false, verifiedAiPrices = false } };
     });
 
     [McpServerTool(Name = "get_research_review", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(Dictionary<string, object>))]
-    [Description("Read a private research job and all accepted/rejected candidates and outstanding issues. Omit jobId to list your latest 50 jobs. Accepted AI reports remain unverified, excluded from basket totals. Requires research.read.")]
+    [Description("Read a private research job and all accepted/rejected candidates and outstanding issues. Omit jobId to list your latest 50 jobs. Accepted AI reports retain their provenance and contribute to totals when their saved option is chosen. Requires research.read.")]
     public Task<object> Review(string? jobId = null, CancellationToken cancellationToken = default) => Safe<object>(async () =>
     {
         var account = McpAccount.Require(context, AiScopes.ResearchRead);
@@ -47,7 +48,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
     });
 
     [McpServerTool(Name = "get_price_refresh_tasks", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Read at most 50 missing/stale private price targets for an owned active list; includes retailer, location and previous observations. Requires research.read and lists.read. Creates no jobs/claims, does not browse or schedule personal AI research. Submit outcomes through submit_product_research.")]
+    [Description("Read at most 50 missing/stale private price targets for an owned active list; includes retailer, location and previous observations. Requires research.read and lists.read. Creates no jobs/claims, does not browse or schedule personal AI research. Submit outcomes through submit_product_research, then use apply_price_refresh for accepted exact-product prices. Preserve lastObservedAt and locationId for its optimistic revision. Ask before refreshing unless the user opted in.")]
     public Task<ResearchRefreshTask[]> Refresh(string listId, int pageSize = 20, CancellationToken cancellationToken = default) => Safe(async () =>
     {
         var account = McpAccount.Require(context, AiScopes.ResearchRead);
@@ -71,6 +72,15 @@ public sealed class ResearchWriteTools(ResearchService research, IHttpContextAcc
     [Description("Submit up to 20 structured product/price reports or retailer issues for your own account. Call get_research_instructions first. Requires research.write. Retry uncertain responses with the same UUID requestId and identical payload. Correct rejected fields using get_research_instructions and a new requestId; do not blindly repeat invalid_arguments. Returns a job ID for review; never adds a list item or verifies an AI price.")]
     public Task<McpMutationResult> Submit(ResearchSubmission submission, CancellationToken cancellationToken) =>
         ResearchReadTools.Safe(() => research.SubmitAsync(McpAccount.Require(context, AiScopes.ResearchWrite), submission, cancellationToken));
+
+    [McpServerTool(Name = "apply_price_refresh", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Save a reviewed exact-product price refresh for an existing active-list mapping, preserving quantities, choices and historical evidence. Requires research.write and lists.read. Call get_price_refresh_tasks, research the same product/source/location, submit_product_research and review first. Automatic=true requires the saved opt-in; otherwise obtain an explicit refresh request. Pass the task lastObservedAt as expectedObservedAt. Retry with identical UUID and payload. Never use add_product_to_list to refresh a price.")]
+    public Task<McpMutationResult> ApplyPriceRefresh(ResearchPriceRefresh refresh, CancellationToken cancellationToken) =>
+        ResearchReadTools.Safe(() => {
+            var account = McpAccount.Require(context, AiScopes.ResearchWrite);
+            McpAccount.Require(context, AiScopes.ListsRead);
+            return research.ApplyPriceRefreshAsync(account, refresh, cancellationToken);
+        });
 
     [McpServerTool(Name = "resolve_research_issue", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
     [Description("Acknowledge/reopen an owned research issue with its current revision, reason and retry-safe UUID. Requires research.write. Resolved or CannotVerify changes workflow status only: it never verifies a price or changes a product/list.")]

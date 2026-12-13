@@ -10,6 +10,7 @@ public class UserAccountConfiguration : IEntityTypeConfiguration<UserAccount>
     {
         builder.HasKey(x => x.Id);
         builder.Property(x => x.IncludeDifferentPackSizes).HasDefaultValue(true);
+        builder.Property(x => x.AutoRefreshAiPrices).HasDefaultValue(false);
         builder.Property(x => x.IncludeDifferentBrands).HasDefaultValue(false);
         builder.Property(x => x.CompareOnlyPreferredShops).HasDefaultValue(false);
         builder.Property(x => x.ContributionEnabled).HasDefaultValue(true);

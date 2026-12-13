@@ -318,7 +318,17 @@ internal sealed class MigrationRehearsalScope : IAsyncDisposable
         ItemA = new() { ShoppingList = ListA, Product = Source, Quantity = 3, Notes = "private-note-a", IsPurchased = true, IsHidden = true,
             PurchasedDate = Past, AddedDate = Past.AddDays(-1), UpdatedDate = Past };
         ItemB = new() { ShoppingList = ListB, Product = Source, Quantity = 7, Notes = "private-note-b", AddedDate = Past, UpdatedDate = Past };
-        Db.AddRange(SourceMap, sharedMap, alternativeMap, ItemA, ItemB); await Db.SaveChangesAsync();
+        Db.AddRange(ListA, ListB, SourceMap, sharedMap, alternativeMap); await Db.SaveChangesAsync();
+        // Use the historical column contract so pre-grouping migrations remain genuine old-schema tests.
+        foreach (var item in new[] { ItemA, ItemB })
+        {
+            item.ShoppingListId = item.ShoppingList.Id; item.ProductId = item.Product.Id;
+            item.Id = (await Db.Database.SqlQuery<long>($"""
+                INSERT INTO "ShoppingListProducts" ("ShoppingListId","ProductId","Quantity","Notes","IsPurchased","IsHidden","PurchasedDate","AddedDate","UpdatedDate")
+                VALUES ({item.ShoppingListId},{item.ProductId},{item.Quantity},{item.Notes},{item.IsPurchased},{item.IsHidden},{item.PurchasedDate},{item.AddedDate},{item.UpdatedDate}) RETURNING "Id" AS "Value"
+                """).ToArrayAsync()).Single();
+            Db.Attach(item);
+        }
         JobA = Job(A, ListA, Source, ItemA); JobB = Job(B, ListB, Source, ItemB);
         var altJob = Job(A, ListA, Alternative, null); Db.AddRange(JobA, JobB, altJob); await Db.SaveChangesAsync();
         Observation = new() { UserAccountId = A.Id, ImportJobId = JobA.Id, Source = "PersonalAdd", Outcome = "Accepted",

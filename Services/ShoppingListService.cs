@@ -95,8 +95,9 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
 
     private async Task<bool> AutoArchiveAsync(ShoppingList list, CancellationToken token)
     {
-        if (!await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == list.Id, token)
-            || await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == list.Id && !i.IsPurchased && !i.IsHidden, token)) return false;
+        var rows = await db.ShoppingListProducts.AsNoTracking().Where(i => i.ShoppingListId == list.Id).ToArrayAsync(token);
+        if (rows.Length == 0 || rows.Where(i => i.ResearchGroupId != null).GroupBy(i => i.ResearchGroupId)
+            .Any(g => !g.Any(i => i.IsGroupChoice)) || rows.Any(i => (i.ResearchGroupId == null || i.IsGroupChoice) && !i.IsPurchased && !i.IsHidden)) return false;
         list.IsArchived = true;
         list.UpdatedDate = clock.GetUtcNow().UtcDateTime;
         await CancelListJobsAsync(list.Id, token);
@@ -143,8 +144,8 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
                 && p.UserAccountId == p.ShopProduct.UserAccountId).ToArrayAsync(token);
         var shopIds = mappings.Select(m => m.ShopId).Distinct().ToArray();
         var shops = await db.Shops.AsNoTracking()
-            .Where(s => s.IsActive && allowed.Contains(s.Id) && (s.Code == "coles" || s.Code == "woolworths" || shopIds.Contains(s.Id)))
-            .OrderBy(s => s.Name).Select(s => new { s.Id, s.Name }).ToArrayAsync(token);
+            .Where(s => s.IsActive && allowed.Contains(s.Id) && (s.Code == "coles" || s.Code == "woolworths" || s.Code == "aldi" || shopIds.Contains(s.Id)))
+            .OrderBy(s => s.Name).Select(s => new { s.Id, s.Name, s.Code }).ToArrayAsync(token);
         var now = clock.GetUtcNow();
         var freshness = new CatalogueFreshnessService();
         var refreshStatuses = await PriceRefreshService.ReadStatusesAsync(db, mappings, now.UtcDateTime, token);
@@ -152,6 +153,11 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
         var personalComparisons = await PersonalRetailerComparisonService.ReadForListAsync(db, accountId, listId, token);
         var alternatives = await new PackAlternativeService(db, clock).ReadAsync(accountId, items.Select(i => i.Product).ToArray(), token);
         var brandAlternatives = await BrandAlternativeService.ReadForProductsAsync(db, clock, accountId, items.Select(i => i.Product).ToArray(), token);
+        var groupIds = items.Where(i => i.ResearchGroupId != null).Select(i => i.ResearchGroupId!.Value).Distinct().ToArray();
+        var groupNames = await db.ResearchJobs.AsNoTracking().Where(j => groupIds.Contains(j.Id) && j.UserAccountId == accountId)
+            .ToDictionaryAsync(j => j.Id, j => j.Query, token);
+        var revisions = items.Where(i => i.ResearchGroupId != null).GroupBy(i => i.ResearchGroupId!.Value)
+            .ToDictionary(g => g.Key, g => ShoppingListGroupChoiceService.Revision(g));
         var rows = items.Select(item => new ShoppingListPlanningItem(Response(item),
             mappings.Where(m => m.ProductId == item.ProductId).GroupBy(m => m.ShopId).Select(group =>
             {
@@ -173,11 +179,12 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
             }).OrderBy(p => p.ShopName).ToArray(), item.Product.UserAccountId is null ? comparisons.GetValueOrDefault(item.Id) : null,
                 alternatives.GetValueOrDefault(item.ProductId, []), brandAlternatives.GetValueOrDefault(item.ProductId, []), PersonalComparison: personalComparisons.GetValueOrDefault(item.Id),
                 ResearchReports: researchReports.GetValueOrDefault(item.ProductId, []),
-                ResearchGroup: researchReports.GetValueOrDefault(item.ProductId, []).FirstOrDefault() is { ResearchQuery: { } query } report
-                    ? new ShoppingListResearchGroup(report.ResearchJobId, query) : null)).ToArray();
+                ResearchGroup: item.ResearchGroupId is { } groupId && groupNames.TryGetValue(groupId, out var query)
+                    ? new ShoppingListResearchGroup(groupId, query, item.IsGroupChoice, revisions[groupId]) : null)).ToArray();
         var substitutions = await new ShoppingListSubstitutionService(db, clock).ReadAsync(accountId, listId, items, brandAlternatives, token);
         rows = rows.Select(row => ShoppingListSubstitutionService.Apply(row, substitutions.GetValueOrDefault(row.Item.Id, []))).ToArray();
         if (!Accessible(list?.UserAccount, list, accountId)) return null;
+        rows = ShoppingListBasketService.IncludeResearchPrices(rows, shops.Select(s => (s.Id, s.Name, s.Code)).ToArray());
         var plan = SummarizePlan(list!.Id, list.Name, rows, shops.Select(s => (s.Id, s.Name)).ToArray());
         plan = plan with { StoreContext = await ShoppingPreferencesService.ContextAsync(db, accountId, token, clock) };
         await transaction.CommitAsync(token);
@@ -214,7 +221,11 @@ public sealed class ShoppingListService(MyShoppingListDbContext db, TimeProvider
             }
             return new(shopId, title, subtotal, count, missing.ToArray(), needsChoice, substitutionCount);
         }
-        return new(id, name, items, Basket(null, "Lowest total across shops"), shops.Select(s => Basket(s.Id, s.Name)).ToArray());
+        // Preserve established non-research substitution behaviour while grouped purchases use one shared policy.
+        if (items.Any(i => i.ResearchGroup is not null || i.ResearchReports?.Length > 0))
+            return ShoppingListBasketService.Summarize(id, name, items, shops);
+        var lowest = Basket(null, "Lowest total across shops");
+        return new(id, name, items, lowest, shops.Select(s => Basket(s.Id, s.Name)).ToArray(), Selected: lowest with { Name = "Your shopping total" }, GroupCount: items.Length);
     }
 
     public async Task<ShoppingListDeleteResult> DeleteAsync(long accountId, long listId, long itemId,

@@ -14,6 +14,8 @@ public class ShoppingListProduct
     public bool IsHidden { get; set; }
     public long? PreferredShopId { get; set; }
     public Shop? PreferredShop { get; set; }
+    public Guid? ResearchGroupId { get; set; }
+    public bool IsGroupChoice { get; set; }
     public DateTime AddedDate { get; set; }
     public DateTime UpdatedDate { get; set; }
 }

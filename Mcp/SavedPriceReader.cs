@@ -21,7 +21,7 @@ public sealed class SavedPriceReader(MyShoppingListDbContext db, TimeProvider cl
         var observations = await db.ShopProductPrices.AsNoTracking().Include(p => p.ShopLocation)
             .Where(p => mappingIds.Contains(p.ShopProductId) && p.UserAccountId == p.ShopProduct.UserAccountId).ToArrayAsync(ct);
         var freshness = new CatalogueFreshnessService();
-        return mappings.GroupBy(m => m.ProductId).ToDictionary(g => g.Key, g => g.SelectMany(m => observations
+        var result = mappings.GroupBy(m => m.ProductId).ToDictionary(g => g.Key, g => g.SelectMany(m => observations
             .Where(p => p.ShopProductId == m.Id).GroupBy(p => p.ShopLocationId).Select(location =>
             {
                 var p = location.OrderByDescending(p => p.CheckedDate).ThenByDescending(p => p.Id).First();
@@ -35,5 +35,19 @@ public sealed class SavedPriceReader(MyShoppingListDbContext db, TimeProvider cl
                     p is { Currency: "AUD", UnitPrice: >= 0 } ? p.UnitPrice : null, "unknown",
                     p.CheckedDate, status, p.SpecialDescription, source.SourceType.ToString(), source.PriceScope.ToString(), source.SourceUrl, m.MatchType == MatchType.Exact);
             })).OrderBy(p => p.StoreId).ThenBy(p => p.LocationId).ToArray());
+        var reports = await ResearchService.ReadSelectedReportsAsync(db, accountId, productIds, ct);
+        foreach (var (productId, values) in reports)
+        {
+            var ai = values.Select(report =>
+            {
+                var mapping = mappings.First(m => m.ProductId == productId && m.ProductUrl == report.SourceUrl && m.Shop.Code == report.Retailer);
+                return new McpSavedPrice(mapping.ShopId.ToString(CultureInfo.InvariantCulture), mapping.Shop.Name,
+                    report.LocationId, report.LocationName, report.ReportedPrice, report.Currency, report.UnitPrice,
+                    report.UnitBasis ?? "unknown", report.ReportedAt.UtcDateTime, "ai_reported_price", null,
+                    "AiResearch", report.PriceScope, report.SourceUrl, report.Match == "exact");
+            });
+            result[productId] = result.GetValueOrDefault(productId, []).Concat(ai).ToArray();
+        }
+        return result;
     }
 }

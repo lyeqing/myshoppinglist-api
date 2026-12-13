@@ -29,12 +29,13 @@ public sealed record ShoppingListPrice(long ShopId, string ShopName, decimal? Pr
 public sealed record ShoppingListComparison(long JobId, string Status, string? ErrorCode, DateTime? RetryAfter,
     bool CanRetry, ShoppingListRetailerCheck[] Retailers);
 public sealed record ShoppingListRetailerCheck(string Name, string Status, string? ErrorCode);
-// Display-only private AI evidence; never an eligible price observation.
+// Account-owned selected research; calculation eligibility does not change its provenance.
 public sealed record ShoppingListResearchReport(Guid CandidateId, Guid ResearchJobId, string Retailer,
     string SourceUrl, decimal? ReportedPrice, string Currency, DateTimeOffset ReportedAt, DateTime SubmittedAt,
     string PriceScope, string? LocationId, string Match, string Evidence, decimal? UnitPrice, string? UnitBasis,
     string? ResearchQuery = null, string? ProductName = null, string? PackLabel = null, string? LocationName = null);
-public sealed record ShoppingListResearchGroup(Guid Id, string Query);
+public sealed record ShoppingListResearchGroup(Guid Id, string Query, bool IsChosen = false, string? Revision = null);
+public sealed record ShoppingListGroupChoiceRequest(long ExpectedAccountId, Guid GroupId, string ExpectedRevision, long ShopId);
 public sealed record ShoppingListPlanningItem(ShoppingListItemResponse Item, ShoppingListPrice[] Prices,
     ShoppingListComparison? Comparison = null, PackAlternative[]? PackAlternatives = null, BrandAlternative[]? BrandAlternatives = null, ShoppingListSubstitutionChoice[]? Substitutions = null, PersonalComparisonResponse? PersonalComparison = null, ShoppingListResearchReport[]? ResearchReports = null,
     ShoppingListResearchGroup? ResearchGroup = null);
@@ -42,7 +43,8 @@ public sealed record ShoppingListMissingItem(long ItemId, string Name, string Re
 public sealed record ShoppingListBasket(long? ShopId, string Name, decimal Subtotal, int PricedCount,
     ShoppingListMissingItem[] MissingItems, int NeedsChoiceCount = 0, int SubstitutionCount = 0);
 public sealed record ShoppingListPlan(long Id, string Name, ShoppingListPlanningItem[] Items,
-    ShoppingListBasket Lowest, ShoppingListBasket[] Retailers, ComparisonStoreContext? StoreContext = null);
+    ShoppingListBasket Lowest, ShoppingListBasket[] Retailers, ComparisonStoreContext? StoreContext = null,
+    ShoppingListBasket? Selected = null, int? GroupCount = null);
 
 // PUT replaces the editable fields; explicit null clears notes. The timestamp protects against stale edits.
 public sealed record ShoppingListItemUpdateRequest(

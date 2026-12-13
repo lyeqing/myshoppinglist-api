@@ -73,7 +73,7 @@ public sealed class ShoppingPreferencesService(MyShoppingListDbContext db, TimeP
                 var capability = registry.FindByCode(s.Code);
                 return new ShoppingPreferenceShop(s.Id, s.Name, s.Code, capability?.IsImplemented == true,
                     capability?.CapabilityStatus ?? "NotImplemented", capability?.CapabilityMessage ?? "Comparison not available yet.");
-            }).ToArray(), account.UpdatedDate, branches.Select(p => BranchResponse(p.ShopLocation, clock.GetUtcNow().UtcDateTime)).ToArray());
+            }).ToArray(), account.UpdatedDate, branches.Select(p => BranchResponse(p.ShopLocation, clock.GetUtcNow().UtcDateTime)).ToArray(), account.AutoRefreshAiPrices);
         await AccountAsync(accountId, ct);
         await tx.CommitAsync(ct);
         return result;
@@ -133,6 +133,7 @@ public sealed class ShoppingPreferencesService(MyShoppingListDbContext db, TimeP
             await db.UserPreferredShops.Where(p => p.UserAccountId == accountId).ExecuteDeleteAsync(ct);
             db.UserPreferredShops.AddRange(request.Shops.Select((s, index) => new UserPreferredShop
             { UserAccountId = accountId, ShopId = s.ShopId, IsEnabled = s.IsEnabled, DisplayOrder = index }));
+            if (request.AutoRefreshAiPrices is { } automatic) account.AutoRefreshAiPrices = automatic;
             account.CompareOnlyPreferredShops = request.CompareOnlyPreferredShops;
             account.IncludeDifferentPackSizes = request.IncludeDifferentPackSizes;
             account.IncludeDifferentBrands = request.IncludeDifferentBrands;
