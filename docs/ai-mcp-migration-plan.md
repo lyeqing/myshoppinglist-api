@@ -125,6 +125,17 @@ Maintain one versioned workflow source reused by concise server instructions, `g
 
 Refresh policy should be configured server-side: propose a 24-hour active-list target, promotion boundaries, 3–7-day inactive targets and failed-attempt backoff. These are refresh targets, not live-price promises. Dedupe by account/product/retailer/location/scope and policy window; unchanged retries do not duplicate observations. Keep current weekly rules until explicitly migrated with regression coverage. A future executor can consume these same contracts; no paid backend worker is proposed now.
 
+### Automatic refresh workflow update — 14 December 2026
+
+The earlier audit and proposed refresh policy above are historical design context. The implemented workflow uses the account's explicit automatic-refresh preference, bounded due tasks and the existing research submission/review/apply services. Version `2026-12-14.1` clarifies the following client sequence; it adds no database fields, executor or provider permissions.
+
+1. Read shopping context. With `priceRefresh.automatic=true`, continue through research, submission, review and `apply_price_refresh(automatic=true)` without another application-level confirmation. A request to preserve products, quantities and store choices permits price-observation updates; an explicit instruction not to update prices overrides the preference. Provider approval prompts remain independent.
+2. Start with the task's saved product URL. If the browsing host requires a search result before opening it, make one exact-product retailer search and open the matching saved URL. Do not bypass retailer restrictions or repeatedly retry blocked sources. A failed or missing-price read saves an issue and leaves the old price/date intact.
+3. Immediately after successfully reading the source price, call `get_research_instructions` again. Its injected server clock returns `serverTimeUtc`; use this for the just-read evidence's `observedAt`. Do not reuse an earlier clock, invent a time or redate old evidence. The clock confirms time only; it does not attest a retailer fetch or independently verify the price.
+4. Submit an exact candidate linked to the existing product, review its acceptance, then apply with the task's original `lastObservedAt`, mapping and location. Save a successful fresh observation even when the amount is unchanged. Preserve products, quantities, chosen options, previous evidence and retry receipts. A revision conflict requires rereading tasks and reassessing, rather than blindly overwriting the revision.
+
+Live acceptance must be repeated independently in Gemini and Claude using an ordinary shopping request and the saved opt-in, with no corrective follow-up or manually supplied source/time. Record successful fetch, post-fetch clock, submitted evidence, `automatic=true` apply receipt and the website's price/date/source. Check a fresh item is skipped and a failed source retains its old date. Keep all live test data. Automated fixtures validate contracts and persistence only; they do not certify provider behavior or retailer access. If a provider needs guidance, report that limitation rather than calling the unattended journey a pass.
+
 ## Current client compatibility and limitations
 
 Official documentation checked 14 November 2026. These are documented capabilities, not successful MyShoppingList client tests. Older indexed Developer Mode guidance differs from the current canonical page; record the actual target account/surface when testing.
