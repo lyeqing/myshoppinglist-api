@@ -31,6 +31,24 @@ public sealed class ResearchTests
             "Synthetic fixture: 12 rolls, 180 sheets per roll, 3 ply; reported AUD 10.", DateTimeOffset.UtcNow.AddMinutes(-2),
             10, Tissue: new(12, 180, 3, 100, 100))]);
 
+    [Fact]
+    public void Instructions_clock_is_scoped_utc_and_sampled_on_every_call()
+    {
+        var context = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "1"), new Claim("scope", AiScopes.ListsRead)], "fixture")) } };
+        var clock = new AccountSecurityTests.SecurityClock { Now = new DateTimeOffset(2026, 12, 14, 12, 30, 0, TimeSpan.FromHours(10.5)) };
+        var tool = new ResearchReadTools(null!, null!, null!, null!, context, clock);
+        var first = System.Text.Json.JsonSerializer.SerializeToElement(tool.Instructions(), PlanJson).GetProperty("serverTimeUtc").GetDateTimeOffset();
+        Assert.Equal(clock.Now.ToUniversalTime(), first);
+        Assert.Equal(TimeSpan.Zero, first.Offset);
+        clock.Now += TimeSpan.FromMinutes(2);
+        var next = System.Text.Json.JsonSerializer.SerializeToElement(tool.Instructions(), PlanJson).GetProperty("serverTimeUtc").GetDateTimeOffset();
+        Assert.Equal(clock.Now.ToUniversalTime(), next);
+        Assert.True(next > first);
+        context.HttpContext.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "1")], "fixture"));
+        Assert.Equal("insufficient_scope", Assert.Throws<McpException>(() => tool.Instructions()).Message);
+    }
+
     [PostgreSqlFact]
     public async Task Refresh_preference_migration_defaults_off_preserves_accounts_and_requires_disabled_rollback()
     {
@@ -82,8 +100,19 @@ public sealed class ResearchTests
         app.Clock.Now += TimeSpan.FromHours(25);
         var task = Assert.Single(await service.RefreshTasksAsync(account.Account.Id, account.ShoppingListId.Value, 20, default));
         Assert.Equal(10, task.PreviousPrice); Assert.Equal("stale_or_promotional_price", task.Reason);
+        Assert.Equal(initial.Candidates[0].Url, task.Url);
+        var failed = initial with { RequestId = Guid.NewGuid(), Candidates = [], Issues = [new("coles", "retailer_inaccessible", "Synthetic blocked-source fixture; no new price observed.")] };
+        var failedJob = await Post<McpMutationResult>(owner, "/api/research", failed);
+        var failedReview = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{failedJob.ResearchJobId}"))!;
+        Assert.Empty(failedReview.Candidates);
+        Assert.Equal("retailer_inaccessible", Assert.Single(failedReview.Issues).Code);
+        var retainedReports = await ResearchService.ReadSelectedReportsAsync(db, account.Account.Id, [before.ProductId], default);
+        Assert.Equal(task.LastObservedAt, Assert.Single(retainedReports[before.ProductId]).ReportedAt.UtcDateTime);
+        var afterFailure = await db.ShoppingListProducts.AsNoTracking().SingleAsync();
+        Assert.Equal(before.UpdatedDate, afterFailure.UpdatedDate);
+        Assert.Equal(before.Quantity, afterFailure.Quantity);
         var replacement = initial with { RequestId = Guid.NewGuid(), Candidates = [initial.Candidates[0] with {
-            RelatedProductId = before.ProductId, Match = "exact", Price = 9, ObservedAt = app.Clock.Now.AddMinutes(-1) }] };
+            RelatedProductId = before.ProductId, Match = "exact", Price = task.PreviousPrice, ObservedAt = app.Clock.Now }] };
         var nextJob = await Post<McpMutationResult>(owner, "/api/research", replacement);
         var next = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{nextJob.ResearchJobId}"))!.Candidates.Single();
         var wrong = replacement with { RequestId = Guid.NewGuid(), Candidates = [replacement.Candidates[0] with { Url = "https://www.coles.com.au/product/other-tissue-56789" }] };
@@ -95,6 +124,13 @@ public sealed class ResearchTests
             new DateTimeOffset(DateTime.SpecifyKind(task.LastObservedAt!.Value, DateTimeKind.Utc)), Automatic: true);
         await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id, request, default));
         await db.UserAccounts.Where(a => a.Id == account.Account.Id).ExecuteUpdateAsync(a => a.SetProperty(x => x.AutoRefreshAiPrices, true));
+        var context = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, account.Account.Id.ToString()), new Claim("scope", AiScopes.ListsRead)], "fixture")) } };
+        var readTool = new ResearchReadTools(service, scope.ServiceProvider.GetRequiredService<ShoppingListService>(),
+            scope.ServiceProvider.GetRequiredService<CurrentListService>(), scope.ServiceProvider.GetRequiredService<ShoppingPreferencesService>(), context, app.Clock);
+        var shoppingContext = System.Text.Json.JsonSerializer.SerializeToElement(await readTool.Context(default), PlanJson);
+        Assert.True(shoppingContext.GetProperty("priceRefresh").GetProperty("automatic").GetBoolean());
+        Assert.Equal(ResearchWorkflow.AutomaticRefreshInstruction, shoppingContext.GetProperty("priceRefresh").GetProperty("instruction").GetString());
         await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id,
             request with { RequestId = Guid.NewGuid(), ExpectedObservedAt = null }, default));
         await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id,
@@ -108,7 +144,7 @@ public sealed class ResearchTests
         Assert.Equal(before.ResearchGroupId, after.ResearchGroupId); Assert.Equal(before.IsGroupChoice, after.IsGroupChoice);
         Assert.Empty(await service.RefreshTasksAsync(account.Account.Id, account.ShoppingListId.Value, 20, default));
         var reports = await ResearchService.ReadSelectedReportsAsync(db, account.Account.Id, [before.ProductId], default);
-        Assert.Equal(9, Assert.Single(reports[before.ProductId]).ReportedPrice);
+        Assert.Equal(task.PreviousPrice, Assert.Single(reports[before.ProductId]).ReportedPrice);
         Assert.Equal(3, await db.ResearchCandidates.CountAsync());
         Assert.Empty(await db.ShopProductPrices.ToArrayAsync());
         using var stranger = app.Client(); var other = await Register(stranger);
@@ -118,7 +154,7 @@ public sealed class ResearchTests
     [Fact]
     public void Instructions_publish_supported_issue_codes_and_a_valid_example()
     {
-        var json = System.Text.Json.JsonSerializer.SerializeToElement(ResearchWorkflow.Instructions(), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(ResearchWorkflow.Instructions(DateTimeOffset.UtcNow), new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
         Assert.Equal(ResearchWorkflow.IssueCodes, json.GetProperty("supportedIssueCodes").EnumerateArray().Select(x => x.GetString()!));
         Assert.Contains(json.GetProperty("fallbackResponseFormat").GetProperty("issues")[0].GetProperty("code").GetString(), ResearchWorkflow.IssueCodes);
         Assert.Equal(1000, json.GetProperty("maxIssueDetailLength").GetInt32());
