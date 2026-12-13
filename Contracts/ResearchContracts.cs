@@ -30,3 +30,9 @@ public sealed record ResearchIssueUpdate(Guid RequestId, int ExpectedRevision, s
 public sealed record ResearchRefreshTask(string MappingId, string ProductId, string Name, string Retailer,
     string Url, string Reason, DateTime? LastObservedAt, DateTime? DueAt, decimal? PreviousPrice,
     string Currency, string PriceScope, string? LocationId);
+
+public sealed record ResearchPriceRefresh(Guid RequestId,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long ListId,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long MappingId,
+    Guid CandidateId, DateTimeOffset? ExpectedObservedAt, bool Automatic = false,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? LocationId = null);

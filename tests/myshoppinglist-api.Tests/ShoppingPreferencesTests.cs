@@ -31,6 +31,26 @@ public class ShoppingPreferencesTests
     }
 
     [PostgreSqlFact]
+    public async Task Automatic_price_refresh_requires_explicit_opt_in_and_older_clients_preserve_it()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var f = await ListFixture.CreateAsync(); await using var other = await ListFixture.CreateAsync();
+        var service = Preferences(f);
+        var original = await service.ReadAsync(f.Scope.UserId, default);
+        Assert.False(original.AutoRefreshAiPrices);
+        var update = new ShoppingPreferencesUpdate(f.Scope.UserId, false, true, false, [], original.UpdatedDate, AutoRefreshAiPrices: true);
+        var enabled = await service.SaveAsync(f.Scope.UserId, update, default);
+        Assert.True(enabled.AutoRefreshAiPrices);
+        await Assert.ThrowsAsync<UserImportException>(() => service.SaveAsync(f.Scope.UserId, update, default));
+        var preserved = await service.SaveAsync(f.Scope.UserId, update with { ExpectedUpdatedDate = enabled.UpdatedDate, AutoRefreshAiPrices = null }, default);
+        Assert.True(preserved.AutoRefreshAiPrices);
+        Assert.False((await service.ReadAsync(other.Scope.UserId, default)).AutoRefreshAiPrices);
+        await Assert.ThrowsAsync<UserImportException>(() => service.SaveAsync(other.Scope.UserId, update, default));
+        var disabled = await service.SaveAsync(f.Scope.UserId, update with { ExpectedUpdatedDate = preserved.UpdatedDate, AutoRefreshAiPrices = false }, default);
+        Assert.False(disabled.AutoRefreshAiPrices);
+    }
+
+    [PostgreSqlFact]
     public async Task Extension_only_aldi_preferences_persist_without_enabling_collection_and_remain_private()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();

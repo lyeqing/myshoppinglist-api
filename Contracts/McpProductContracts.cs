@@ -8,6 +8,7 @@ public sealed record McpSavedPrice(string StoreId, string Store, string? Locatio
 public sealed record McpListItem(string Id, McpProduct Product, int Quantity, string QuantityUnit, string? Notes,
     bool Purchased, bool Hidden, DateTime UpdatedAt, McpSavedPrice[] SavedPrices);
 public sealed record McpListItemsResult(int Version, string ListId, McpListItem[] Items, string? NextBeforeId,
-    string? ListUrl = null, ShoppingListComparisonResult? Comparison = null);
+    string? ListUrl = null, ShoppingListComparisonResult? Comparison = null, McpProductGroup[]? ProductGroups = null);
+public sealed record McpProductGroup(string Id, string Name, string[] ItemIds, string? ChosenItemId, string? ChosenStoreId, int? PackageQuantity);
 public sealed record McpSavedProduct(McpProduct Product, bool Favorite, bool Essential, McpSavedPrice[] SavedPrices);
 public sealed record McpProductSearchResult(int Version, McpSavedProduct[] Items, int Total, int? NextOffset);

@@ -96,7 +96,7 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                     IssuesJson = JsonSerializer.Serialize(errors, Json) });
                 Issue(input.Retailer, acceptedCandidate ? input.Price.HasValue ? "price_unverified" : "price_unavailable" : "candidate_rejected",
                     acceptedCandidate ? input.Price.HasValue
-                        ? "Review the source and customer choice. AI-reported prices are not verified and are excluded from basket totals."
+                        ? "Review the source and customer choice. AI-found prices retain their source and date and contribute to totals when their saved option is chosen."
                         : "No price was supplied. You can select the product without a price or research the retailer again."
                         : "Candidate rejected: " + string.Join(", ", errors), input.Key);
                 if (acceptedCandidate && input.Price.HasValue && ResearchEvidenceValidator.UnitPrice(input).Value is null)
@@ -163,7 +163,7 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             .Select(location => new { location.Id, location.Name, Retailer = location.Shop.Code }).ToArrayAsync(ct);
         return reports
             .GroupBy(row => row.ProductId).ToDictionary(group => group.Key, group => group
-                .DistinctBy(row => row.Report.Url)
+                .DistinctBy(row => (row.Report.Url, row.Report.ShopLocationId))
                 .Select(row => {
                     var unit = ResearchEvidenceValidator.UnitPrice(row.Report);
                     return new ShoppingListResearchReport(row.Candidate.Id, row.Candidate.ResearchJobId,
@@ -222,7 +222,17 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             job.Status = "Selected";
             await db.SaveChangesAsync(ct);
             var added = await library.AddOwnedAsync(account, resolved.Product.Id, request.ListId, request.Quantity, ct);
-            var item = await db.ShoppingListProducts.AsNoTracking().SingleAsync(i => i.Id == added.ItemId, ct);
+            var item = await db.ShoppingListProducts.SingleAsync(i => i.Id == added.ItemId, ct);
+            if (item.ResearchGroupId is null)
+            {
+                var groupExists = await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == request.ListId && i.ResearchGroupId == job.Id && i.Id != item.Id, ct);
+                item.ResearchGroupId = job.Id;
+                item.IsGroupChoice = !groupExists;
+                if (item.IsGroupChoice) item.PreferredShopId = shop.Id;
+                var now = new DateTime(clock.GetUtcNow().UtcTicks / 10 * 10, DateTimeKind.Utc);
+                item.UpdatedDate = now > item.UpdatedDate ? now : item.UpdatedDate.AddTicks(10);
+                await db.SaveChangesAsync(ct);
+            }
             return new(1, added.AlreadyOnList ? "already_on_list" : "added", request.RequestId.ToString(), false,
                 request.ListId.ToString(CultureInfo.InvariantCulture), added.ItemId.ToString(CultureInfo.InvariantCulture), item.UpdatedDate);
         }, ct);
@@ -243,6 +253,69 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             return new(1, "issue_updated", request.RequestId.ToString(), false);
         }, ct);
 
+    public Task<McpMutationResult> ApplyPriceRefreshAsync(long account, ResearchPriceRefresh request, CancellationToken ct)
+    {
+        if (request.RequestId == Guid.Empty || request.CandidateId == Guid.Empty || request.ListId <= 0 || request.MappingId <= 0)
+            throw new UserImportException(400, "Provide a refresh task, reviewed candidate and retry-safe request ID.");
+        return commands.ExecuteAsync(account, request.RequestId, "apply_price_refresh", request, async () =>
+        {
+            // Match the normal catalogue/account/list lock order; retry receipts are managed by the coordinator.
+            await ProductService.LockCatalogueAsync(db, ct);
+            var user = await db.UserAccounts.FromSqlInterpolated($"""SELECT * FROM "UserAccounts" WHERE "Id"={account} FOR UPDATE""").SingleAsync(ct);
+            if (request.Automatic && !user.AutoRefreshAiPrices)
+                throw new UserImportException(403, "Automatic price refresh is not enabled. Ask the user first.");
+            var list = await db.ShoppingLists.FromSqlInterpolated($"""SELECT * FROM "ShoppingLists" WHERE "Id"={request.ListId} AND "UserAccountId"={account} FOR UPDATE""").SingleOrDefaultAsync(ct);
+            var now = clock.GetUtcNow().UtcDateTime;
+            if (list is null || list.IsArchived || list.ExpiresDate <= now) throw new UserImportException(404, "Choose an active shopping list.");
+            var mapping = await db.ShopProducts.Include(m => m.Product).Include(m => m.Shop).SingleOrDefaultAsync(m => m.Id == request.MappingId
+                && m.UserAccountId == account && m.Product.UserAccountId == account && m.IsActive && m.Shop.IsActive && !m.Product.IsDeleted, ct);
+            if (mapping is null || !await ShoppingPreferencesService.AllowsAsync(db, account, mapping.ShopId, ct)
+                || !await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == list.Id && i.ProductId == mapping.ProductId && !i.IsHidden && !i.IsPurchased, ct))
+                throw new UserImportException(404, "The refresh target is no longer available on this list.");
+            var candidate = await db.ResearchCandidates.SingleOrDefaultAsync(c => c.Id == request.CandidateId && c.UserAccountId == account
+                && c.Validation == "AcceptedUnverified" && db.ResearchJobs.Any(j => j.Id == c.ResearchJobId && j.UserAccountId == account), ct)
+                ?? throw new UserImportException(404, "Choose an accepted research candidate.");
+            var report = JsonSerializer.Deserialize<ResearchCandidateInput>(candidate.ReportJson, Json)!;
+            if (validator.Validate(report).Length != 0 || report.Price is null || report.RelatedProductId != mapping.ProductId
+                || report.ShopLocationId != request.LocationId || report.Retailer != mapping.Shop.Code || report.Url != mapping.ProductUrl || report.Match != "exact"
+                || matching.Match(ProductMatchingService.Identity(mapping.Product), report.Identity).Type != MatchType.Exact
+                || candidate.SelectedProductId is { } selected && selected != mapping.ProductId)
+                throw new UserImportException(400, "Refresh must describe the same exact product, package and source with an observed price.");
+            if (report.ShopLocationId is { } location && !await db.ShopLocations.AnyAsync(l => l.Id == location && l.ShopId == mapping.ShopId && l.IsActive, ct))
+                throw new UserImportException(400, "The observed location is unavailable.");
+            var latest = await RefreshObservationsAsync(account, [mapping], ct);
+            var previous = latest.GetValueOrDefault(mapping.Id, []).FirstOrDefault(o => o.LocationId == report.ShopLocationId);
+            if ((latest.GetValueOrDefault(mapping.Id, []).Length > 0 && previous is null)
+                || previous?.ObservedAt != request.ExpectedObservedAt?.UtcDateTime)
+                throw new UserImportException(409, "The saved price changed. Read refresh tasks before trying again.");
+            if (report.ObservedAt.UtcDateTime <= previous?.ObservedAt || report.ObservedAt.UtcDateTime < now.AddHours(-options.Value.ActivePriceHours))
+                throw new UserImportException(400, "Supply a new, recent observation; old evidence cannot refresh a price.");
+            candidate.SelectedProductId = mapping.ProductId;
+            list.UpdatedDate = new DateTime(Math.Max(now.Ticks / 10 * 10, list.UpdatedDate.Ticks + 10), DateTimeKind.Utc);
+            await db.SaveChangesAsync(ct);
+            return new(1, "price_refreshed", request.RequestId.ToString(), false, ResearchJobId: candidate.ResearchJobId.ToString());
+        }, ct);
+    }
+
+    private sealed record RefreshObservation(decimal? Price, DateTime? ObservedAt, DateTime? DueAt, string Currency, string Scope, long? LocationId);
+    private async Task<Dictionary<long, RefreshObservation[]>> RefreshObservationsAsync(long account, ShopProduct[] mappings, CancellationToken ct)
+    {
+        var ids = mappings.Select(m => m.Id).ToArray();
+        var prices = await db.ShopProductPrices.AsNoTracking().Where(p => ids.Contains(p.ShopProductId) && p.UserAccountId == account).ToArrayAsync(ct);
+        var reports = await ReadSelectedReportsAsync(db, account, mappings.Select(m => m.ProductId).Distinct().ToArray(), ct);
+        return mappings.ToDictionary(m => m.Id, m => {
+            var observations = prices.Where(p => p.ShopProductId == m.Id).Select(p => {
+                var due = p.CheckedDate.AddHours(options.Value.ActivePriceHours);
+                if (p.SpecialEndDate is { } end && end < due) due = end;
+                if (p.SpecialStartDate is { } start && start > p.CheckedDate && start < due) due = start;
+                return new RefreshObservation(p.Price, p.CheckedDate, due, p.Currency, p.PriceScope.ToString(), p.ShopLocationId);
+            }).Concat(reports.GetValueOrDefault(m.ProductId, []).Where(r => r.Retailer == m.Shop.Code && r.SourceUrl == m.ProductUrl)
+                .Select(r => new RefreshObservation(r.ReportedPrice, r.ReportedAt.UtcDateTime, r.ReportedAt.UtcDateTime.AddHours(options.Value.ActivePriceHours),
+                    r.Currency, r.PriceScope, long.TryParse(r.LocationId, out var id) ? id : null)));
+            return observations.GroupBy(o => o.LocationId).Select(g => g.OrderByDescending(o => o.ObservedAt).First()).ToArray();
+        });
+    }
+
     public async Task<ResearchRefreshTask[]> RefreshTasksAsync(long account, long listId, int pageSize, CancellationToken ct)
     {
         await Account(account, ct);
@@ -262,17 +335,15 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             var rows = await query.Where(m => m.Id > cursor).OrderBy(m => m.Id).Take(100).ToArrayAsync(ct);
             if (rows.Length == 0) break;
             var ids = rows.Select(m => m.Id).ToArray();
-            var prices = await db.ShopProductPrices.AsNoTracking().Where(p => ids.Contains(p.ShopProductId) && p.UserAccountId == account).ToArrayAsync(ct);
+            var latest = await RefreshObservationsAsync(account, rows, ct);
             foreach (var m in rows)
             {
                 cursor = m.Id;
-                var observations = prices.Where(p => p.ShopProductId == m.Id).ToArray();
-                foreach (var p in observations.Length == 0 ? new ShopProductPrice?[] { null } : observations)
+                var observations = latest.GetValueOrDefault(m.Id, []);
+                foreach (var p in observations.Length == 0 ? new RefreshObservation?[] { null } : observations)
                 {
-                    var due = p is null ? (DateTime?)null : p.CheckedDate.AddHours(options.Value.ActivePriceHours);
-                    if (p?.SpecialEndDate is { } end && end < due) due = end;
-                    if (p?.SpecialStartDate is { } start && start > p.CheckedDate && start < due) due = start;
-                    if (p is not null && p.CheckedDate <= now && due > now) continue;
+                    var due = p?.DueAt;
+                    if (p?.Price is not null && p.ObservedAt <= now && due > now) continue;
                     var url = urls.Validate(m.ProductUrl);
                     if (!url.IsValid || ResearchEvidenceValidator.ProductCode(m.Shop.Code, url.ProductUrl!) is null) continue;
                     var safeUrl = new UriBuilder(url.ProductUrl!) { Query = "", Fragment = "" }.Uri.AbsoluteUri;
@@ -281,8 +352,8 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                         && db.ResearchJobs.Any(j => j.Id == i.ResearchJobId && j.CreatedAt > now.AddHours(-options.Value.RetryHours)), ct);
                     if (recentFailure) continue;
                     output.Add(new(m.Id.ToString(CultureInfo.InvariantCulture), m.ProductId.ToString(CultureInfo.InvariantCulture), m.Product.Name,
-                        m.Shop.Code, safeUrl, p is null ? "missing_price" : "stale_or_promotional_price", p?.CheckedDate, due, p?.Price,
-                        p?.Currency ?? "AUD", p?.PriceScope.ToString() ?? "Unknown", p?.ShopLocationId?.ToString(CultureInfo.InvariantCulture)));
+                        m.Shop.Code, safeUrl, p?.Price is null ? "missing_price" : "stale_or_promotional_price", p?.ObservedAt, due, p?.Price,
+                        p?.Currency ?? "AUD", p?.Scope ?? "Unknown", p?.LocationId?.ToString(CultureInfo.InvariantCulture)));
                     if (output.Count == pageSize) return output.ToArray();
                 }
             }

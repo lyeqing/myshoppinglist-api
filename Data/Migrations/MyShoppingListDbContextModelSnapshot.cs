@@ -2718,6 +2718,9 @@ namespace myshoppinglist_api.Data.Migrations
                     b.Property<DateTime>("AddedDate")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("IsGroupChoice")
+                        .HasColumnType("boolean");
+
                     b.Property<bool>("IsHidden")
                         .HasColumnType("boolean");
 
@@ -2740,6 +2743,9 @@ namespace myshoppinglist_api.Data.Migrations
                     b.Property<int>("Quantity")
                         .HasColumnType("integer");
 
+                    b.Property<Guid?>("ResearchGroupId")
+                        .HasColumnType("uuid");
+
                     b.Property<long>("ShoppingListId")
                         .HasColumnType("bigint");
 
@@ -2752,11 +2758,19 @@ namespace myshoppinglist_api.Data.Migrations
 
                     b.HasIndex("ProductId");
 
+                    b.HasIndex("ResearchGroupId");
+
                     b.HasIndex("ShoppingListId", "ProductId")
                         .IsUnique();
 
+                    b.HasIndex("ShoppingListId", "ResearchGroupId")
+                        .IsUnique()
+                        .HasFilter("\"IsGroupChoice\" AND \"ResearchGroupId\" IS NOT NULL");
+
                     b.ToTable("ShoppingListProducts", null, t =>
                         {
+                            t.HasCheckConstraint("CK_ShoppingListProducts_GroupChoice", "NOT \"IsGroupChoice\" OR (\"ResearchGroupId\" IS NOT NULL AND \"PreferredShopId\" IS NOT NULL)");
+
                             t.HasCheckConstraint("CK_ShoppingListProducts_Quantity", "\"Quantity\" > 0");
                         });
                 });
@@ -2768,6 +2782,11 @@ namespace myshoppinglist_api.Data.Migrations
                         .HasColumnType("bigint");
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<bool>("AutoRefreshAiPrices")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false);
 
                     b.Property<bool>("CompareOnlyPreferredShops")
                         .ValueGeneratedOnAdd()
@@ -3919,6 +3938,11 @@ namespace myshoppinglist_api.Data.Migrations
                         .HasForeignKey("ProductId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("myshoppinglist_api.Models.ResearchJob", null)
+                        .WithMany()
+                        .HasForeignKey("ResearchGroupId")
+                        .OnDelete(DeleteBehavior.NoAction);
 
                     b.HasOne("myshoppinglist_api.Models.ShoppingList", "ShoppingList")
                         .WithMany()

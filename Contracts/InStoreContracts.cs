@@ -9,4 +9,4 @@ public sealed record InStoreBasket(long ShopId, string ShopName, decimal Subtota
     decimal ComparableSubtotal, decimal SavingsBySplitting, int NeedsChoiceCount = 0, int SubstitutionCount = 0);
 public sealed record InStoreDetail(long Id, string Name, InStoreRetailer[] Retailers, InStoreItem[] Items,
     int RemainingCount, InStoreBasket[] Baskets, decimal SplitSubtotal, int SplitPricedCount,
-    int ComparableCount, decimal ComparableSplitSubtotal, ComparisonStoreContext? StoreContext = null);
+    int ComparableCount, decimal ComparableSplitSubtotal, ComparisonStoreContext? StoreContext = null, int PendingGroupChoiceCount = 0);

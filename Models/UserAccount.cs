@@ -15,6 +15,7 @@ public class UserAccount
     public bool CompareOnlyPreferredShops { get; set; }
     public bool IncludeDifferentPackSizes { get; set; } = true;
     public bool IncludeDifferentBrands { get; set; }
+    public bool AutoRefreshAiPrices { get; set; }
     public bool ContributionEnabled { get; set; } = true;
     public bool ContributionBlocked { get; set; }
     public string? RestrictionReason { get; set; }

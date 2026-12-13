@@ -24,7 +24,8 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
         var lists = await Accessible(accountId).OrderByDescending(l => l.UpdatedDate).ToArrayAsync(token);
         var ids = lists.Select(l => l.Id).ToArray();
         var items = await db.ShoppingListProducts.AsNoTracking().Where(i => ids.Contains(i.ShoppingListId)
-            && !i.IsHidden && !i.Product.IsDeleted && (i.Product.UserAccountId == null || i.Product.UserAccountId == accountId))
+            && !i.IsHidden && !i.Product.IsDeleted && (i.ResearchGroupId == null || i.IsGroupChoice)
+            && (i.Product.UserAccountId == null || i.Product.UserAccountId == accountId))
             .Select(i => new { i.ShoppingListId, i.ProductId, i.IsPurchased }).ToArrayAsync(token);
         var productIds = items.Select(i => i.ProductId).Distinct().ToArray();
         var mappings = await Mappings(productIds, accountId).ToArrayAsync(token);
@@ -61,6 +62,20 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
 
     public async Task<InStoreDetail?> DetailAsync(long accountId, long listId, CancellationToken token)
     {
+        if (await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == listId && i.ShoppingList.UserAccountId == accountId && i.ResearchGroupId != null, token))
+        {
+            var plan = await new ShoppingListService(db, clock).PlanAsync(accountId, listId, token);
+            if (plan is null) return null;
+            var pending = plan.Items.Where(r => r.ResearchGroup is not null).GroupBy(ShoppingListBasketService.Key)
+                .Count(g => !g.Any(r => r.ResearchGroup!.IsChosen));
+            var chosen = plan.Items.Where(r => (r.ResearchGroup is null || r.ResearchGroup.IsChosen) && !r.Item.IsHidden).ToArray();
+            var chosenRows = chosen.Select(r => new InStoreItem(r.Item, r.Prices.Where(p => r.ResearchGroup is null || p.ShopId == r.Item.PreferredShopId).Select(p => new InStorePrice(p.ShopId, p.ShopName,
+                p.IncludedInTotal ? p.Price : null, p.Status, p.CheckedDate, p.Multibuy, p.QuantityPrice,
+                Observation: p.Observation, Substitution: p.Substitution)).ToArray(), r.PackAlternatives, r.BrandAlternatives, r.Substitutions)).ToArray();
+            var chosenRetailers = plan.Retailers.Select(b => new InStoreRetailer(b.ShopId!.Value, b.Name)).ToArray();
+            var summary = Summarize(listId, plan.Name, chosenRetailers, chosenRows);
+            return summary with { StoreContext = plan.StoreContext, PendingGroupChoiceCount = pending };
+        }
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var list = await Accessible(accountId).SingleOrDefaultAsync(l => l.Id == listId, token);
         if (list is null) return null;
@@ -119,6 +134,38 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
         if (requested.Length is < 1 or > 3 || requested.Distinct(StringComparer.Ordinal).Count() != requested.Length
             || requested.Any(code => !supported.Contains(code, StringComparer.Ordinal)))
             throw new UserImportException(400, "Choose distinct supported retailer codes.");
+        if (await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == listId && i.ShoppingList.UserAccountId == accountId && i.ResearchGroupId != null, token))
+        {
+            var plan = await new ShoppingListService(db, clock).PlanAsync(accountId, listId, token);
+            if (plan is null) return null;
+            var enabled = await ShoppingPreferencesService.AllowedShops(db, accountId).Where(s => requested.Contains(s.Code))
+                .OrderBy(s => s.Code).Select(s => new { s.Id, s.Name, s.Code }).ToArrayAsync(token);
+            var active = plan.Items.GroupBy(ShoppingListBasketService.Key).Where(g =>
+                !(g.FirstOrDefault(r => r.ResearchGroup?.IsChosen == true) ?? g.First()).Item.IsPurchased
+                && !(g.FirstOrDefault(r => r.ResearchGroup?.IsChosen == true) ?? g.First()).Item.IsHidden).SelectMany(g => g).ToArray();
+            var summary = ShoppingListBasketService.Summarize(listId, plan.Name, active, enabled.Select(s => (s.Id, s.Name)).ToArray());
+            var productGroups = active.GroupBy(ShoppingListBasketService.Key).Select(g =>
+            {
+                var first = g.First();
+                var choice = g.FirstOrDefault(r => r.ResearchGroup?.IsChosen == true) ?? (first.ResearchGroup is null ? first : null);
+                return new McpProductGroup(g.Key, first.ResearchGroup?.Query ?? first.Item.Product.Name,
+                    g.Select(r => r.Item.Id.ToString(CultureInfo.InvariantCulture)).ToArray(), choice?.Item.Id.ToString(CultureInfo.InvariantCulture),
+                    choice?.Item.PreferredShopId?.ToString(CultureInfo.InvariantCulture), choice?.Item.Quantity);
+            }).ToArray();
+            var group = new ShoppingListComparisonGroup("SavedPrices", "AUD", 0, null, enabled.Select(shop =>
+            {
+                var basket = summary.Retailers.Single(b => b.ShopId == shop.Id);
+                return new ShoppingListComparisonStore(shop.Id.ToString(CultureInfo.InvariantCulture), shop.Code, shop.Name,
+                    basket.MissingItems.Length == 0 ? "complete_saved_coverage" : "partial_saved_coverage", basket.PricedCount,
+                    basket.MissingItems.Length, basket.PricedCount > 0 || summary.GroupCount == 0 ? basket.Subtotal : null, null);
+            }).ToArray());
+            return new(1, listId.ToString(CultureInfo.InvariantCulture), "whole_active_list", summary.GroupCount ?? 0, clock.GetUtcNow().UtcDateTime,
+                [group], ["Includes saved AI prices. Source dates and locations are retained; unknown locations are not national prices.",
+                    "One purchase per group. Brands and pack sizes can differ; quantities count packages.",
+                    "Incomplete subtotals cannot establish the cheapest complete basket."],
+                new(summary.Selected!.Name, summary.Selected.Subtotal, summary.Selected.PricedCount, summary.Selected.NeedsChoiceCount,
+                    summary.Selected.MissingItems.Select(m => new ShoppingListComparisonMissingGroup(m.ItemId.ToString(CultureInfo.InvariantCulture), m.Name, m.Reason)).ToArray()), summary.GroupCount, productGroups);
+        }
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var list = await Accessible(accountId).Where(l => !l.UserAccount.IsTrial).SingleOrDefaultAsync(l => l.Id == listId, token);
         if (list is null) return null;

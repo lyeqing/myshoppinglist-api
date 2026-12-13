@@ -23,12 +23,97 @@ namespace myshoppinglist_api.Tests;
 [Collection("Import worker database")]
 public sealed class ResearchTests
 {
+    private static readonly System.Text.Json.JsonSerializerOptions PlanJson = new(System.Text.Json.JsonSerializerDefaults.Web) { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
     // Synthetic evidence: these are fixtures, never actual advertised retailer prices.
     internal static ResearchSubmission Submission() => new(Guid.NewGuid(), "Choose Kleenex toilet tissue", ResearchWorkflow.Version,
         [new("kleenex-1", "coles", "https://www.coles.com.au/product/kleenex-tissue-12345",
             new() { Name = "Kleenex tissue 12 rolls", Brand = "Kleenex", PackQuantity = 12 },
             "Synthetic fixture: 12 rolls, 180 sheets per roll, 3 ply; reported AUD 10.", DateTimeOffset.UtcNow.AddMinutes(-2),
             10, Tissue: new(12, 180, 3, 100, 100))]);
+
+    [PostgreSqlFact]
+    public async Task Refresh_preference_migration_defaults_off_preserves_accounts_and_requires_disabled_rollback()
+    {
+        await using var f = await MigrationRehearsalScope.CreateAsync(latest: false);
+        var migrator = f.Db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20261213011147_AddShoppingListGroupChoices");
+        await f.Db.Database.ExecuteSqlRawAsync("""INSERT INTO "UserAccounts" ("DisplayName","Email","PasswordHash","PasswordSalt","IsTrial","IsActive","IsPaid","CreatedDate","UpdatedDate","ContributionBlocked") VALUES ('Retained migration fixture','migration-refresh@example.test','fixture','fixture',false,true,false,now(),now(),false)""");
+        await f.Db.Database.MigrateAsync();
+        Assert.False((await f.Db.UserAccounts.AsNoTracking().SingleAsync()).AutoRefreshAiPrices);
+        Assert.False(f.Db.Database.HasPendingModelChanges());
+        await f.Db.UserAccounts.ExecuteUpdateAsync(a => a.SetProperty(x => x.AutoRefreshAiPrices, true));
+        await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync("20261213011147_AddShoppingListGroupChoices"));
+        Assert.Equal("Retained migration fixture", (await f.Db.UserAccounts.AsNoTracking().SingleAsync()).DisplayName);
+        await f.Db.UserAccounts.ExecuteUpdateAsync(a => a.SetProperty(x => x.AutoRefreshAiPrices, false));
+        await migrator.MigrateAsync("20261213011147_AddShoppingListGroupChoices");
+        await f.Db.Database.MigrateAsync();
+        Assert.False((await f.Db.UserAccounts.AsNoTracking().SingleAsync()).AutoRefreshAiPrices);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("research.write")]
+    [InlineData("lists.read")]
+    public async Task Refresh_tool_requires_both_price_write_and_list_read_scopes(string scopes)
+    {
+        var context = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "1"), new Claim("scope", scopes)], "fixture")) } };
+        var tool = new ResearchWriteTools(null!, context);
+        var error = await Assert.ThrowsAsync<McpException>(() => tool.ApplyPriceRefresh(new(Guid.NewGuid(), 1, 1, Guid.NewGuid(), null), default));
+        Assert.Equal("insufficient_scope", error.Message);
+    }
+
+    [PostgreSqlFact]
+    public async Task Refresh_saves_new_evidence_without_adding_items_and_enforces_opt_in_revision_identity_and_retries()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var owner = app.Client(); var account = await Register(owner);
+        var initial = Submission();
+        initial = initial with { Candidates = [initial.Candidates[0] with { Identity = initial.Candidates[0].Identity with { GTIN = "4006381333931" } }] };
+        var submitted = await Post<McpMutationResult>(owner, "/api/research", initial);
+        var review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{submitted.ResearchJobId}"))!;
+        await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), review.Candidates.Single().Id, account.ShoppingListId!.Value, 3));
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        var service = scope.ServiceProvider.GetRequiredService<ResearchService>();
+        Assert.Empty(await service.RefreshTasksAsync(account.Account.Id, account.ShoppingListId.Value, 20, default));
+        var before = await db.ShoppingListProducts.AsNoTracking().SingleAsync();
+        app.Clock.Now += TimeSpan.FromHours(25);
+        var task = Assert.Single(await service.RefreshTasksAsync(account.Account.Id, account.ShoppingListId.Value, 20, default));
+        Assert.Equal(10, task.PreviousPrice); Assert.Equal("stale_or_promotional_price", task.Reason);
+        var replacement = initial with { RequestId = Guid.NewGuid(), Candidates = [initial.Candidates[0] with {
+            RelatedProductId = before.ProductId, Match = "exact", Price = 9, ObservedAt = app.Clock.Now.AddMinutes(-1) }] };
+        var nextJob = await Post<McpMutationResult>(owner, "/api/research", replacement);
+        var next = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{nextJob.ResearchJobId}"))!.Candidates.Single();
+        var wrong = replacement with { RequestId = Guid.NewGuid(), Candidates = [replacement.Candidates[0] with { Url = "https://www.coles.com.au/product/other-tissue-56789" }] };
+        var wrongJob = await Post<McpMutationResult>(owner, "/api/research", wrong);
+        var wrongCandidate = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{wrongJob.ResearchJobId}"))!.Candidates.Single();
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id,
+            new(Guid.NewGuid(), account.ShoppingListId.Value, long.Parse(task.MappingId), wrongCandidate.Id, task.LastObservedAt), default));
+        var request = new ResearchPriceRefresh(Guid.NewGuid(), account.ShoppingListId.Value, long.Parse(task.MappingId), next.Id,
+            new DateTimeOffset(DateTime.SpecifyKind(task.LastObservedAt!.Value, DateTimeKind.Utc)), Automatic: true);
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id, request, default));
+        await db.UserAccounts.Where(a => a.Id == account.Account.Id).ExecuteUpdateAsync(a => a.SetProperty(x => x.AutoRefreshAiPrices, true));
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id,
+            request with { RequestId = Guid.NewGuid(), ExpectedObservedAt = null }, default));
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id,
+            request with { RequestId = Guid.NewGuid(), LocationId = 123 }, default));
+        var refreshed = await service.ApplyPriceRefreshAsync(account.Account.Id, request, default);
+        Assert.Equal("price_refreshed", refreshed.Status);
+        Assert.True((await service.ApplyPriceRefreshAsync(account.Account.Id, request, default)).Replayed);
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(account.Account.Id, request with { RequestId = Guid.NewGuid() }, default));
+        var after = await db.ShoppingListProducts.AsNoTracking().SingleAsync();
+        Assert.Equal(before.Id, after.Id); Assert.Equal(3, after.Quantity);
+        Assert.Equal(before.ResearchGroupId, after.ResearchGroupId); Assert.Equal(before.IsGroupChoice, after.IsGroupChoice);
+        Assert.Empty(await service.RefreshTasksAsync(account.Account.Id, account.ShoppingListId.Value, 20, default));
+        var reports = await ResearchService.ReadSelectedReportsAsync(db, account.Account.Id, [before.ProductId], default);
+        Assert.Equal(9, Assert.Single(reports[before.ProductId]).ReportedPrice);
+        Assert.Equal(3, await db.ResearchCandidates.CountAsync());
+        Assert.Empty(await db.ShopProductPrices.ToArrayAsync());
+        using var stranger = app.Client(); var other = await Register(stranger);
+        await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(other.Account.Id, request with { RequestId = Guid.NewGuid(), Automatic = false }, default));
+    }
 
     [Fact]
     public void Instructions_publish_supported_issue_codes_and_a_valid_example()
@@ -197,12 +282,12 @@ public sealed class ResearchTests
         await using var tx = await db.Database.BeginTransactionAsync();
         await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY");
         var tasks = await scope.ServiceProvider.GetRequiredService<ResearchService>().RefreshTasksAsync(first.Account.Id, first.ShoppingListId.Value, 20, default);
-        Assert.Equal("missing_price", Assert.Single(tasks).Reason);
+        Assert.Empty(tasks);
         await tx.CommitAsync();
     }
 
     [PostgreSqlFact]
-    public async Task Selected_reports_are_private_display_metadata_and_never_prices_or_totals()
+    public async Task Selected_reports_are_private_calculation_inputs_without_overwriting_observations_or_group_choices()
     {
         await using var isolated = await IsolatedDatabaseScope.CreateAsync();
         await using var app = new AccountSecurityTests.SecurityFactory();
@@ -214,11 +299,13 @@ public sealed class ResearchTests
         var candidate = Assert.Single(review.Candidates);
         await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), candidate.Id, session.ShoppingListId!.Value, 2));
         var path = $"/api/shopping-lists/{session.ShoppingListId}/plan";
-        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!;
         var row = Assert.Single(plan.Items);
         var report = Assert.Single(row.ResearchReports!);
         Assert.Equal(candidate.Id, report.CandidateId); Assert.Equal(review.Id, report.ResearchJobId);
-        Assert.Equal(new ShoppingListResearchGroup(review.Id, submission.Query), row.ResearchGroup);
+        var originalGroupId = review.Id;
+        Assert.Equal(review.Id, row.ResearchGroup!.Id); Assert.Equal(submission.Query, row.ResearchGroup.Query);
+        Assert.True(row.ResearchGroup.IsChosen); Assert.NotNull(row.ResearchGroup.Revision);
         Assert.Equal(submission.Query, report.ResearchQuery);
         Assert.Equal(submission.Candidates[0].Identity.Name, report.ProductName);
         Assert.Equal("12 units per package", report.PackLabel);
@@ -228,9 +315,9 @@ public sealed class ResearchTests
         Assert.Equal(submission.Candidates[0].ObservedAt, report.ReportedAt);
         Assert.Equal(submission.Candidates[0].Url, report.SourceUrl);
         Assert.Equal("Unknown", report.PriceScope); Assert.Equal("uncertain", report.Match);
-        Assert.Equal(0, plan.Lowest.Subtotal); Assert.Equal(0, plan.Lowest.PricedCount);
-        Assert.Single(plan.Lowest.MissingItems); Assert.All(row.Prices, price => Assert.False(price.IncludedInTotal));
-        Assert.All(row.Prices, price => Assert.Null(price.Price));
+        Assert.Equal(20, plan.Selected!.Subtotal); Assert.Equal(1, plan.Selected.PricedCount);
+        Assert.Empty(plan.Selected.MissingItems);
+        Assert.Equal(SourceType.AiResearch, Assert.Single(row.Prices).Observation!.SourceType);
         Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync(path)).StatusCode);
         var updated = row.Item.UpdatedDate;
         app.Clock.Now += TimeSpan.FromMinutes(1);
@@ -241,18 +328,18 @@ public sealed class ResearchTests
         await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), review.Candidates.Single().Id, session.ShoppingListId.Value, 9));
         // An unselected later report must not replace the customer's selected evidence.
         await Post<McpMutationResult>(owner, "/api/research", newer with { RequestId = Guid.NewGuid(), Candidates = [newer.Candidates[0] with { Price = 99 }] });
-        plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!;
         row = Assert.Single(plan.Items); report = Assert.Single(row.ResearchReports!);
-        Assert.Equal(review.Id, row.ResearchGroup!.Id);
+        Assert.Equal(originalGroupId, row.ResearchGroup!.Id);
         Assert.Equal(12, report.ReportedPrice); Assert.Equal(newer.Candidates[0].ObservedAt, report.ReportedAt);
         Assert.Equal(2, row.Item.Quantity); Assert.Equal(updated, row.Item.UpdatedDate);
-        Assert.Equal(0, plan.Lowest.PricedCount);
+        Assert.Equal(1, plan.Selected!.PricedCount); Assert.Equal(24, plan.Selected.Subtotal);
         using var scope = app.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
         Assert.Empty(await db.ShopProductPrices.ToArrayAsync()); Assert.Empty(await db.ShopProductPriceHistory.ToArrayAsync());
         await db.ShopProducts.ExecuteUpdateAsync(set => set.SetProperty(mapping => mapping.IsActive, false));
-        var inactive = Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items);
-        Assert.Empty(inactive.ResearchReports!); Assert.Null(inactive.ResearchGroup);
+        var inactive = Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!.Items);
+        Assert.Empty(inactive.ResearchReports!); Assert.Equal(originalGroupId, inactive.ResearchGroup!.Id);
     }
 
     [PostgreSqlFact]
@@ -272,14 +359,14 @@ public sealed class ResearchTests
         var review = (await owner.GetFromJsonAsync<ResearchReview>($"/api/research/{receipt.ResearchJobId}"))!;
         await Post<McpMutationResult>(owner, "/api/research/select", new ResearchSelection(Guid.NewGuid(), review.Candidates.Single().Id, session.ShoppingListId!.Value, 1));
         var path = $"/api/shopping-lists/{session.ShoppingListId}/plan";
-        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path))!;
+        var plan = (await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!;
         Assert.Equal("Marion", Assert.Single(Assert.Single(plan.Items).ResearchReports!).LocationName);
-        Assert.Equal(0, plan.Lowest.PricedCount);
+        Assert.Equal(1, plan.Selected!.PricedCount);
         location.ShopId = (await db.Shops.SingleAsync(s => s.Code == "woolworths")).Id;
         await db.SaveChangesAsync();
-        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!).LocationName);
+        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!.Items).ResearchReports!).LocationName);
         location.ShopId = shop.Id; location.IsActive = false; await db.SaveChangesAsync();
-        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path))!.Items).ResearchReports!).LocationName);
+        Assert.Null(Assert.Single(Assert.Single((await owner.GetFromJsonAsync<ShoppingListPlan>(path, PlanJson))!.Items).ResearchReports!).LocationName);
     }
 
     [PostgreSqlFact]

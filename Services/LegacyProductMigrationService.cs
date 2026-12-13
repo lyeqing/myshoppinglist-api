@@ -244,6 +244,14 @@ public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, Ti
     private async Task<Snapshot> ReadAsync(CancellationToken ct)
     {
         var tables = await PresentTablesAsync(ct);
+        var groupColumns = await db.Database.SqlQueryRaw<int>("""
+            SELECT count(*)::integer AS "Value" FROM information_schema.columns
+            WHERE table_schema=current_schema() AND table_name='ShoppingListProducts'
+                AND column_name IN ('ResearchGroupId','IsGroupChoice')
+            """).SingleAsync(ct);
+        if (groupColumns is not (0 or 2)) throw new InvalidOperationException("Shopping group schema is incomplete.");
+        var listItems = groupColumns == 2 ? db.ShoppingListProducts.AsNoTracking()
+            : db.ShoppingListProducts.FromSqlRaw("""SELECT i.*, NULL::uuid AS "ResearchGroupId", false AS "IsGroupChoice" FROM "ShoppingListProducts" i""").AsNoTracking();
         var state = new Snapshot { Tables = tables,
             Database = await db.Database.SqlQueryRaw<string>("SELECT current_database() AS \"Value\"").SingleAsync(ct),
             Schema = await db.Database.SqlQueryRaw<string>("SELECT current_schema() AS \"Value\"").SingleAsync(ct),
@@ -251,7 +259,7 @@ public sealed class LegacyProductMigrationService(MyShoppingListDbContext db, Ti
             Products = await db.Products.AsNoTracking().ToDictionaryAsync(p => p.Id, ct),
             Mappings = await db.ShopProducts.AsNoTracking().ToDictionaryAsync(p => p.Id, ct),
             Lists = await db.ShoppingLists.AsNoTracking().ToDictionaryAsync(p => p.Id, ct),
-            Items = await db.ShoppingListProducts.AsNoTracking().ToListAsync(ct),
+            Items = await listItems.ToListAsync(ct),
             Preferences = await db.UserProductPreferences.AsNoTracking().ToListAsync(ct),
             Activities = await db.UserProductActivities.AsNoTracking().ToListAsync(ct),
             Jobs = await db.ProductImportJobs.AsNoTracking().ToDictionaryAsync(p => p.Id, ct),
