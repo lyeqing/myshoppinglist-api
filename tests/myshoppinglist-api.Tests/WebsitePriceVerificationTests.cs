@@ -354,7 +354,10 @@ public sealed class WebsitePriceVerificationTests
             var migrator = db.GetService<IMigrator>();
             await migrator.MigrateAsync("20261122000100_AddAccountEmailChange");
             var owner = new UserAccount { DisplayName = "Preserved", Email = "preserved@example.test", PasswordHash = "fixture", PasswordSalt = "fixture", CreatedDate = DateTime.UtcNow, UpdatedDate = DateTime.UtcNow };
-            db.Add(owner); await db.SaveChangesAsync();
+            owner.Id = (await db.Database.SqlQuery<long>($"""
+                INSERT INTO "UserAccounts" ("DisplayName","Email","PasswordHash","PasswordSalt","IsTrial","IsActive","IsPaid","CreatedDate","UpdatedDate","ContributionBlocked")
+                VALUES ({owner.DisplayName},{owner.Email},{owner.PasswordHash},{owner.PasswordSalt},false,true,false,{owner.CreatedDate},{owner.UpdatedDate},false) RETURNING "Id" AS "Value"
+                """).ToArrayAsync()).Single();
             await migrator.MigrateAsync();
             Assert.Equal("Preserved", (await db.UserAccounts.SingleAsync()).DisplayName);
             var receiptId = Guid.NewGuid();
