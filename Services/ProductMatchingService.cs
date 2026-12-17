@@ -58,6 +58,35 @@ public sealed class ProductMatchingService(ProductNormalisationService normalisa
             : new(MatchType.NoMatch, 0, false, "insufficient_identity");
     }
 
+    // Caller has already proved both URLs identify the same retailer SKU.
+    public bool MatchesSavedPrice(ProductIdentity saved, ProductIdentity observed)
+    {
+        var a = normalisation.Normalise(saved);
+        var b = normalisation.Normalise(observed);
+        if (Match(saved, observed).Contradiction || Different(a.Brand, b.Brand) || Different(a.Variant, b.Variant)
+            || a.PackSize != b.PackSize || a.PackUnit != b.PackUnit
+            || (a.PackQuantity ?? 1) != (b.PackQuantity ?? 1)) return false;
+        if (a.PackSize is null ? a.PackQuantity is null || b.PackQuantity is null : string.IsNullOrEmpty(a.PackUnit))
+            return false;
+
+        // Keep all meaningful title tokens, including numbers and dietary claims.
+        // Remove only a corroborated measurement and a known brand prefix.
+        var brand = a.Brand;
+        string? Title(ProductIdentity item)
+        {
+            var conflict = false;
+            var title = Regex.Replace(item.Name, @"\b\d+(?:\.\d+)?\s*(?:kg|g|ml|l|grams?|kilograms?|litres?|millilitres?)\b", m =>
+            {
+                if (normalisation.ParsePackSize(m.Value) != (a.PackSize, a.PackUnit)) conflict = true;
+                return " ";
+            }, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            var text = normalisation.Text(title);
+            if (brand != null && text.StartsWith(brand + " ", StringComparison.Ordinal)) text = text[(brand.Length + 1)..];
+            return conflict || text.Length == 0 ? null : text;
+        }
+        return Title(saved) is { } title && title == Title(observed);
+    }
+
     public static ProductIdentity Identity(Product product) => new()
     {
         Name = product.Name,

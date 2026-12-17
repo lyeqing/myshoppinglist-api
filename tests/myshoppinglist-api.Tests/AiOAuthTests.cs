@@ -236,6 +236,7 @@ public sealed class AiOAuthTests
         await using var client = await McpClient.CreateAsync(transport);
         var discoveredTools = await client.ListToolsAsync();
         Assert.Contains(discoveredTools, t => t.Name == "get_my_lists");
+        Assert.DoesNotContain(discoveredTools, t => t.Name == "refresh_saved_prices");
         // MCP accepts any output value, but outputSchema itself must be a JSON object.
         // A reflected return type of object otherwise emits boolean true and rejects the whole catalog in Claude.
         Assert.All(discoveredTools, tool =>
@@ -354,9 +355,14 @@ public sealed class AiOAuthTests
         Assert.Contains(await client.ListPromptsAsync(), p => p.Name == "research_groceries");
         if (research)
         {
+            var refreshTool = Assert.Single(await client.ListToolsAsync(), t => t.Name == "refresh_saved_prices");
+            Assert.True(refreshTool.ProtocolTool.InputSchema.GetProperty("properties").TryGetProperty("batch", out _));
             var request = ResearchTests.Submission();
             if (!approveWrites)
             {
+                var deniedRefresh = await client.CallToolAsync("refresh_saved_prices", new Dictionary<string, object?> {
+                    ["batch"] = new SavedPriceBatch(Guid.NewGuid(), 1, true, []) });
+                Assert.Equal("insufficient_scope", deniedRefresh.StructuredContent!.Value.GetProperty("error").GetString());
                 var denied = await client.CallToolAsync("submit_product_research", new Dictionary<string, object?> { ["submission"] = request });
                 Assert.Equal("insufficient_scope", denied.StructuredContent!.Value.GetProperty("error").GetString());
                 var deniedList = await client.CallToolAsync("create_list", new Dictionary<string, object?> { ["requestId"] = Guid.NewGuid().ToString(), ["name"] = "Denied" });
@@ -370,7 +376,8 @@ public sealed class AiOAuthTests
             Assert.Equal("issues[0].code", invalid.StructuredContent.Value.GetProperty("field").GetString());
             Assert.Contains("price_unavailable", invalid.StructuredContent.Value.GetProperty("allowedValues").EnumerateArray().Select(x => x.GetString()));
             Assert.DoesNotContain("PRIVATE EVIDENCE", invalid.StructuredContent.Value.ToString());
-            request = request with { RequestId = Guid.NewGuid() };
+            var previous = app.Clock.Now.AddHours(-25);
+            request = request with { RequestId = Guid.NewGuid(), Candidates = [request.Candidates[0] with { ObservedAt = previous }] };
             var submitted = await client.CallToolAsync("submit_product_research", new Dictionary<string, object?> { ["submission"] = request });
             Assert.NotEqual(true, submitted.IsError);
             var jobId = submitted.StructuredContent!.Value.GetProperty("researchJobId").GetString()!;
@@ -383,7 +390,17 @@ public sealed class AiOAuthTests
             Assert.NotEqual(true, selected.IsError);
             Assert.Equal(2, (await browser.GetFromJsonAsync<ShoppingListItemPage>($"/api/shopping-lists/{ownList}/items"))!.Items.Single().Quantity);
             using var scope = app.Services.CreateScope();
-            Assert.Empty(await scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>().ShopProductPrices.ToArrayAsync());
+            var database = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+            var mapping = await database.ShopProducts.SingleAsync();
+            var refresh = await client.CallToolAsync("refresh_saved_prices", new Dictionary<string, object?> {
+                ["batch"] = new SavedPriceBatch(Guid.NewGuid(), ownList, false, [
+                    new(mapping.Id, mapping.ProductUrl, "Synthetic tissue price $11", previous,
+                        "Kleenex tissue 12 rolls", 11, app.Clock.Now, PackQuantity: 12)]) });
+            Assert.NotEqual(true, refresh.IsError);
+            Assert.Equal("price_refreshed", refresh.StructuredContent!.Value.GetProperty("results")[0].GetProperty("status").GetString());
+            var page = await browser.GetFromJsonAsync<ShoppingListItemPage>($"/api/shopping-lists/{ownList}/items");
+            Assert.Equal(2, page!.Items.Single().Quantity);
+            Assert.Empty(await database.ShopProductPrices.ToArrayAsync());
             return;
         }
         if (!enableWrites) return;

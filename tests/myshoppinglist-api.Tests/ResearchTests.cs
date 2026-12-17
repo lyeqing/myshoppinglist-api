@@ -193,6 +193,85 @@ public sealed class ResearchTests
         Assert.Equal(tasks, await service.RefreshTasksAsync(id, list, 20, default));
     }
 
+    [Theory]
+    [InlineData("lists.read research.write")]
+    [InlineData("lists.read research.read")]
+    [InlineData("research.write research.read")]
+    public async Task Batch_requires_all_three_scopes(string scopes)
+    {
+        var context = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "1"), new Claim("scope", scopes)], "fixture")) } };
+        var tool = new ResearchWriteTools(null!, context);
+        var error = await Assert.ThrowsAsync<McpException>(() => tool.RefreshSavedPrices(new(Guid.NewGuid(), 1, true, []), default));
+        Assert.Equal("insufficient_scope", error.Message);
+    }
+
+    [PostgreSqlFact]
+    public async Task Saved_price_batch_is_scoped_partial_revision_checked_and_replayable()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var owner = app.Client();
+        using var stranger = app.Client();
+        var account = await Register(owner);
+        var other = await Register(stranger);
+        var id = account.Account.Id;
+        var list = account.ShoppingListId!.Value;
+        using var scope = app.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<ResearchService>();
+        var initial = Submission();
+        var milk = initial.Candidates[0] with { Key = "milk", Url = "https://www.coles.com.au/product/milk-67890",
+            Identity = new() { Name = "Milk 2L", PackSize = 2000, PackUnit = "mL" }, Tissue = null,
+            Evidence = "Synthetic fixture: Milk 2L, AUD 4.", Price = 4 };
+        var saved = await service.SubmitAsync(id, initial with { Candidates = [initial.Candidates[0], milk] }, default);
+        var review = await service.ReviewAsync(id, Guid.Parse(saved.ResearchJobId!), default);
+        foreach (var candidate in review.Candidates)
+            await service.SelectAsync(id, new(Guid.NewGuid(), candidate.Id, list, 1), default);
+        app.Clock.Now += TimeSpan.FromHours(25);
+        var tasks = await service.RefreshTasksAsync(id, list, 20, default);
+        Assert.Equal(2, tasks.Length);
+        var target = tasks.Single(t => t.Url == milk.Url);
+        var tissue = tasks.Single(t => t.Url != milk.Url);
+        Assert.Equal("67890", target.ProductCode);
+        var observed = new SavedPriceObservation(long.Parse(target.MappingId), target.Url, milk.Evidence,
+            target.LastObservedAt, "Milk 2L", 4, app.Clock.Now, 2, "L");
+        var missing = new SavedPriceObservation(long.Parse(tissue.MappingId), tissue.Url, "Synthetic unavailable",
+            tissue.LastObservedAt, Issue: "price_unavailable");
+        var batch = new SavedPriceBatch(Guid.NewGuid(), list, true, [observed, missing]);
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        await Assert.ThrowsAsync<UserImportException>(() => service.RefreshSavedPricesAsync(id, batch, default));
+        await Assert.ThrowsAsync<UserImportException>(() => service.RefreshSavedPricesAsync(other.Account.Id, batch with { Automatic = false }, default));
+        await Assert.ThrowsAsync<ResearchValidationException>(() => service.RefreshSavedPricesAsync(id, batch with { Observations = [observed, observed] }, default));
+        await db.UserAccounts.Where(a => a.Id == id).ExecuteUpdateAsync(a => a.SetProperty(x => x.AutoRefreshAiPrices, true));
+        async Task<string> Attempt(SavedPriceObservation input)
+        {
+            var result = await service.RefreshSavedPricesAsync(id, batch with { RequestId = Guid.NewGuid(), Observations = [input] }, default);
+            return Assert.Single(result.Results!).Status;
+        }
+        Assert.Equal("source_mismatch", await Attempt(observed with { Url = tissue.Url }));
+        Assert.Equal("location_mismatch", await Attempt(observed with { LocationId = 123 }));
+        Assert.Equal("fresh_observation_required", await Attempt(observed with { ObservedAt = app.Clock.Now.AddHours(-1) }));
+        Assert.Equal("identity_ambiguous", await Attempt(observed with { Name = "Other product" }));
+        Assert.Equal(2, await db.ResearchCandidates.CountAsync());
+        var savedBatch = await service.RefreshSavedPricesAsync(id, batch, default);
+        Assert.Equal("partial", savedBatch.Status);
+        Assert.Equal(1, savedBatch.Refreshed);
+        Assert.Equal(1, savedBatch.Failed);
+        Assert.False(savedBatch.Results![0].PriceChanged);
+        Assert.Equal("price_unavailable", savedBatch.Results[1].Status);
+        var replay = await service.RefreshSavedPricesAsync(id, batch, default);
+        Assert.True(replay.Replayed);
+        Assert.Equal(savedBatch.Results, replay.Results);
+        await Assert.ThrowsAsync<McpException>(() => service.RefreshSavedPricesAsync(id, batch with { Observations = [missing] }, default));
+        Assert.Equal("revision_conflict", await Attempt(observed));
+        Assert.Equal(3, await db.ResearchCandidates.CountAsync());
+        Assert.Equal(tissue, Assert.Single(await service.RefreshTasksAsync(id, list, 20, default)));
+        Assert.Equal("retailer_inaccessible", await Attempt(missing with { Issue = "retailer_inaccessible" }));
+        Assert.Empty(await service.RefreshTasksAsync(id, list, 20, default));
+        Assert.Equal(2, await db.ShoppingListProducts.CountAsync());
+        Assert.Empty(await db.ShopProductPrices.ToArrayAsync());
+    }
+
     [Fact]
     public void Instructions_publish_supported_issue_codes_and_a_valid_example()
     {

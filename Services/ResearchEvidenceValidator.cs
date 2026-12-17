@@ -17,6 +17,15 @@ public sealed class ResearchEvidenceValidator(ProductUrlValidator urls, ProductN
         _ => null
     };
 
+    public bool SameRetailerProduct(string retailer, string savedUrl, string observedUrl)
+    {
+        var saved = urls.Validate(savedUrl);
+        var observed = urls.Validate(observedUrl);
+        return saved.IsValid && observed.IsValid && saved.Retailer!.Code == retailer && observed.Retailer!.Code == retailer
+            && ProductCode(retailer, saved.ProductUrl!) is { Length: > 0 } code
+            && code == ProductCode(retailer, observed.ProductUrl!);
+    }
+
     public string[] Validate(ResearchCandidateInput r)
     {
         var errors = new List<string>();

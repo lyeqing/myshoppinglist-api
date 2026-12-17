@@ -39,8 +39,11 @@ public sealed class McpMutationCoordinator(MyShoppingListDbContext db, TimeProvi
                     ?? throw new InvalidOperationException("Invalid mutation receipt.")) with { Replayed = true };
             }
             var result = await mutate();
+            var receipt = JsonSerializer.Serialize(result, Json);
+            // A batch must commit together with its entire replayable outcome.
+            if (receipt.Length > 10000) throw new McpException("receipt_too_large");
             db.McpMutationReceipts.Add(new() { UserAccountId = accountId, RequestId = requestId, Operation = operation,
-                RequestHash = hash, ResultJson = JsonSerializer.Serialize(result, Json), CreatedDate = clock.GetUtcNow().UtcDateTime });
+                RequestHash = hash, ResultJson = receipt, CreatedDate = clock.GetUtcNow().UtcDateTime });
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
             return result;

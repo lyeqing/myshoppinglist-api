@@ -2,6 +2,16 @@
 
 14 November 2026 · Local implementation delivered in phases; external activation remains open.
 
+## Saved price refresh (December 2026)
+
+For existing products, start with shopping context unless already known. Read `get_price_refresh_tasks`, open the saved pages and immediately get `serverTimeUtc` from `get_research_instructions` after a successful read. Submit `refresh_saved_prices` with a batch of 1–20 unique mapping/location observations, a UUID requestId, listId and automatic flag. Use automatic only for opted-in customers. Otherwise ask first. Target three MCP calls with known context or four including context for one successful item. Browser calls, host approvals and provider limits vary.
+
+Copy each task's mappingId, locationId and lastObservedAt (as expectedObservedAt). Supply the observed product URL, name, pack, AUD price, scope, factual evidence and observedAt. Branch prices require StoreSpecific scope. The server checks both retailer product codes, conflicting identity details, normalized package and title, location, due status and previous observation. It preserves the saved product link. Supply just the task reference, URL, issue and evidence for retailer_inaccessible or price_unavailable. Never give old observations a new timestamp. A fresh report must be submitted within 15 minutes of observation.
+
+Only price_refreshed advances history, including unchanged amounts. Other outcomes keep the prior observation. Read per-item results even on partial success. Replay identical payloads with the same UUID after uncertain delivery. Reread and reassess revision conflicts before a new request. AI reports remain unverified. No schema change. Older clients can still submit, review and apply separately.
+
+Live acceptance requires separate Gemini and Claude conversations, retailer access checks and website comparison of amounts, dates, source links and unchanged choices. Synthetic test success alone cannot establish provider compatibility.
+
 ## Implementation progress
 
 The owner authorized implementation after the initial audit. The inventory/design below is the pre-implementation snapshot; [AI connections](AI_CONNECTIONS.md) now owns the implemented contracts and operating limits. Existing comparison arithmetic, subscription rules and extension capabilities are preserved.
