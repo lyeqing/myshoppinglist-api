@@ -36,7 +36,7 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
     public Task<McpMutationResult> SubmitAsync(long account, ResearchSubmission request, CancellationToken ct)
     {
         if (request.RequestId == Guid.Empty || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 500
-            || request.WorkflowVersion != ResearchWorkflow.Version || request.Candidates is null || request.Candidates.Length > 20
+            || request.WorkflowVersion is not (ResearchWorkflow.Version or ResearchWorkflow.PreviousVersion) || request.Candidates is null || request.Candidates.Length > 20
             || request.Issues?.Length > 20 || request.Candidates.Length == 0 && (request.Issues?.Length ?? 0) == 0
             || request.Candidates.Any(r => r is null || string.IsNullOrWhiteSpace(r.Key) || r.Key.Length > 80
                 || string.IsNullOrWhiteSpace(r.Retailer) || r.Retailer.Length > 40 || r.Url is null
@@ -57,6 +57,18 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
         return commands.ExecuteAsync(account, request.RequestId, "submit_product_research", request, async () =>
         {
             await Account(account, ct);
+            // Validate after receipt lookup so a retry still works if the mapping is later removed.
+            for (var index = 0; index < (request.Issues?.Length ?? 0); index++)
+            {
+                var issue = request.Issues![index];
+                if (issue.MappingId is not { } id) continue;
+                if (issue.Code != "retailer_inaccessible" || id <= 0 ||
+                    !await db.ShopProducts.AnyAsync(m => m.Id == id && m.UserAccountId == account &&
+                        m.Product.UserAccountId == account && !m.Product.IsDeleted && m.IsActive &&
+                        m.Shop.IsActive && m.Shop.Code == issue.Retailer, ct))
+                    throw new ResearchValidationException($"issues[{index}].mappingId",
+                        "Use the matching refresh task mappingId for retailer_inaccessible only.");
+            }
             var now = clock.GetUtcNow().UtcDateTime;
             var job = new ResearchJob { Id = Guid.NewGuid(), UserAccountId = account, Query = request.Query.Trim(),
                 WorkflowVersion = request.WorkflowVersion, CreatedAt = now };
@@ -104,7 +116,7 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             }
             foreach (var issue in request.Issues ?? [])
             {
-                Issue(issue.Retailer, issue.Code, issue.Detail);
+                Issue(issue.Retailer, issue.Code, issue.Detail, issue.MappingId is { } id ? MappingTarget(id) : "");
             }
             job.Status = accepted == 0 ? "Failed" : accepted < request.Candidates.Length || request.Issues?.Length > 0 ? "PartiallyCompleted" : "AwaitingSelection";
             db.ResearchIssues.AddRange(issues.Values);
@@ -316,6 +328,8 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
         });
     }
 
+    private static string MappingTarget(long id) => "mapping:" + id.ToString(CultureInfo.InvariantCulture);
+
     public async Task<ResearchRefreshTask[]> RefreshTasksAsync(long account, long listId, int pageSize, CancellationToken ct)
     {
         await Account(account, ct);
@@ -334,11 +348,19 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
         {
             var rows = await query.Where(m => m.Id > cursor).OrderBy(m => m.Id).Take(100).ToArrayAsync(ct);
             if (rows.Length == 0) break;
-            var ids = rows.Select(m => m.Id).ToArray();
+            var retailers = rows.Select(m => m.Shop.Code).Distinct().ToArray();
+            var targets = rows.Select(m => MappingTarget(m.Id)).ToArray();
+            var cutoff = now.AddHours(-options.Value.RetryHours);
+            var blocked = await db.ResearchIssues.Where(i => i.UserAccountId == account && retailers.Contains(i.Retailer)
+                && i.Status == "Open" && i.Code == "retailer_inaccessible" && (i.Target == "" || targets.Contains(i.Target))
+                && db.ResearchJobs.Any(j => j.Id == i.ResearchJobId && j.UserAccountId == account && j.CreatedAt > cutoff))
+                .Select(i => new { i.Retailer, i.Target }).Distinct().ToListAsync(ct);
             var latest = await RefreshObservationsAsync(account, rows, ct);
             foreach (var m in rows)
             {
                 cursor = m.Id;
+                var target = MappingTarget(m.Id);
+                if (blocked.Any(i => i.Retailer == m.Shop.Code && (i.Target == "" || i.Target == target))) continue;
                 var observations = latest.GetValueOrDefault(m.Id, []);
                 foreach (var p in observations.Length == 0 ? new RefreshObservation?[] { null } : observations)
                 {
@@ -347,10 +369,6 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                     var url = urls.Validate(m.ProductUrl);
                     if (!url.IsValid || ResearchEvidenceValidator.ProductCode(m.Shop.Code, url.ProductUrl!) is null) continue;
                     var safeUrl = new UriBuilder(url.ProductUrl!) { Query = "", Fragment = "" }.Uri.AbsoluteUri;
-                    var recentFailure = await db.ResearchIssues.AnyAsync(i => i.UserAccountId == account && i.Retailer == m.Shop.Code
-                        && i.Status == "Open" && i.Code == "retailer_inaccessible"
-                        && db.ResearchJobs.Any(j => j.Id == i.ResearchJobId && j.CreatedAt > now.AddHours(-options.Value.RetryHours)), ct);
-                    if (recentFailure) continue;
                     output.Add(new(m.Id.ToString(CultureInfo.InvariantCulture), m.ProductId.ToString(CultureInfo.InvariantCulture), m.Product.Name,
                         m.Shop.Code, safeUrl, p?.Price is null ? "missing_price" : "stale_or_promotional_price", p?.ObservedAt, due, p?.Price,
                         p?.Currency ?? "AUD", p?.Scope ?? "Unknown", p?.LocationId?.ToString(CultureInfo.InvariantCulture)));

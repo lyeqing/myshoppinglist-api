@@ -15,7 +15,9 @@ public sealed record ResearchCandidateInput(string Key, string Retailer, string 
     TissueAttributes? Tissue = null);
 public sealed record TissueAttributes(int? Rolls = null, int? SheetsPerRoll = null, int? Ply = null,
     decimal? SheetWidthMm = null, decimal? SheetLengthMm = null);
-public sealed record ResearchIssueInput(string Retailer, string Code, string Detail);
+public sealed record ResearchIssueInput(string Retailer, string Code, string Detail,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? MappingId = null);
 public sealed record ResearchCandidateView(Guid Id, ResearchCandidateInput Report, string Validation,
     string[] Issues, string PriceVerification, decimal? ComparableUnitPrice, string? UnitBasis,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? SelectedProductId,

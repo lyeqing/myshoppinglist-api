@@ -69,7 +69,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
 public sealed class ResearchWriteTools(ResearchService research, IHttpContextAccessor context)
 {
     [McpServerTool(Name = "submit_product_research", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Submit up to 20 structured product/price reports or retailer issues for your own account. Call get_research_instructions first. Requires research.write. Retry uncertain responses with the same UUID requestId and identical payload. Correct rejected fields using get_research_instructions and a new requestId; do not blindly repeat invalid_arguments. Returns a job ID for review; never adds a list item or verifies an AI price.")]
+    [Description("Submit up to 20 product reports or retailer issues for your account. Call get_research_instructions first. Requires research.write. " + ResearchWorkflow.BlockedSourceRule + " Retry uncertain responses with the same UUID requestId and identical payload. Correct rejected fields with a new requestId. Returns a job ID for review. Never adds a list item or verifies an AI price.")]
     public Task<McpMutationResult> Submit(ResearchSubmission submission, CancellationToken cancellationToken) =>
         ResearchReadTools.Safe(() => research.SubmitAsync(McpAccount.Require(context, AiScopes.ResearchWrite), submission, cancellationToken));
 
