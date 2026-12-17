@@ -31,7 +31,24 @@ public sealed record ResearchSelection(Guid RequestId, Guid CandidateId, long Li
 public sealed record ResearchIssueUpdate(Guid RequestId, int ExpectedRevision, string Status, string Reason);
 public sealed record ResearchRefreshTask(string MappingId, string ProductId, string Name, string Retailer,
     string Url, string Reason, DateTime? LastObservedAt, DateTime? DueAt, decimal? PreviousPrice,
-    string Currency, string PriceScope, string? LocationId);
+    string Currency, string PriceScope, string? LocationId, string? ProductCode = null,
+    string? Brand = null, string? Variant = null, int? PackQuantity = null, decimal? PackSize = null, string? PackUnit = null);
+
+public sealed record SavedPriceBatch(Guid RequestId,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long ListId,
+    [property: JsonRequired] bool Automatic, SavedPriceObservation[] Observations);
+
+public sealed record SavedPriceObservation(
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long MappingId,
+    string Url, string Evidence, DateTimeOffset? ExpectedObservedAt,
+    string? Name = null, decimal? Price = null, DateTimeOffset? ObservedAt = null,
+    decimal? PackSize = null, string? PackUnit = null, int? PackQuantity = null,
+    string? Brand = null, string? Variant = null, string? GTIN = null,
+    [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long? LocationId = null,
+    string PriceScope = "Unknown", string? Promotion = null, string? Issue = null, string Currency = "AUD");
+
+public sealed record SavedPriceResult(string MappingId, string? LocationId, string Status,
+    decimal? PreviousPrice = null, decimal? CurrentPrice = null, bool? PriceChanged = null, bool ObservationUpdated = false);
 
 public sealed record ResearchPriceRefresh(Guid RequestId,
     [property: JsonNumberHandling(JsonNumberHandling.AllowReadingFromString | JsonNumberHandling.WriteAsString)] long ListId,

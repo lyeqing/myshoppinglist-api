@@ -19,6 +19,25 @@ public class ProductMatchingTests
         Assert.True(_matcher.Match(a with { GTIN = "9300675014779" }, b with { GTIN = "4006381333931" }).Contradiction);
     }
     private readonly ProductMatchingService _matcher = new(new());
+    [Fact]
+    public void Saved_sku_accepts_equivalent_measures_without_barcode_and_rejects_conflicts()
+    {
+        var milk = new ProductIdentity { Name = "Coles Full Cream Milk 2L", Brand = "Coles", PackSize = 2,
+            PackUnit = "L", PackQuantity = 1, GTIN = "4006381333931", Variant = "Full cream" };
+        var read = new ProductIdentity { Name = "Full cream milk | 2000 mL", PackSize = 2000, PackUnit = "ml" };
+        Assert.True(_matcher.MatchesSavedPrice(milk, read));
+        Assert.NotEqual(MatchType.Exact, _matcher.Match(milk, read).Type);
+        foreach (var wrong in new[] { read with { Name = "Skim Milk 2L" }, read with { Brand = "Other" },
+            read with { GTIN = "9300675014779" }, read with { Name = "Full cream milk 3L" },
+            read with { PackQuantity = 2 }, read with { PackUnit = "g" }, read with { PackSize = null },
+            read with { Variant = "Lite" }, read with { Name = "Full Cream Milk 2 x 2L" } })
+            Assert.False(_matcher.MatchesSavedPrice(milk, wrong));
+
+        var pasta = new ProductIdentity { Name = "Cucina Pasta Spaghetti 500g", Brand = "Cucina", PackSize = 500, PackUnit = "g" };
+        Assert.True(_matcher.MatchesSavedPrice(pasta, pasta with { Name = "Pasta Spaghetti", PackSize = .5m, PackUnit = "kg" }));
+        Assert.False(_matcher.MatchesSavedPrice(pasta, pasta with { Name = "Pasta Penne" }));
+    }
+
     private static ProductIdentity Coke => new()
     {
         Name = "Coca-Cola Classic Cans 24 x 375mL",

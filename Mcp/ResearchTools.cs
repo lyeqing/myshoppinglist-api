@@ -11,7 +11,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
     ShoppingPreferencesService preferences, IHttpContextAccessor context, TimeProvider clock)
 {
     [McpServerTool(Name = "get_research_instructions", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true, OutputSchemaType = typeof(Dictionary<string, object>))]
-    [Description("Call before grocery research and immediately after successfully reading a retailer price to obtain serverTimeUtc for that observation. Returns current evidence, matching, refresh authorization and safe save rules. The clock is not proof of a retailer fetch; never use it to redate old evidence or a failed search. Does not browse retailers.")]
+    [Description("Call before new product research or immediately AFTER reading fresh prices to get serverTimeUtc for observedAt. For saved prices proceed directly to refresh_saved_prices. Never redate old evidence or failed lookups.")]
     public object Instructions()
     {
         McpAccount.Require(context, AiScopes.ListsRead);
@@ -48,7 +48,7 @@ public sealed class ResearchReadTools(ResearchService research, ShoppingListServ
     });
 
     [McpServerTool(Name = "get_price_refresh_tasks", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Read at most 50 missing/stale price targets for an owned active list. Start browsing with each task url; if the host requires search grounding, search the exact product on that retailer and open the matching saved URL. Requires research.read and lists.read. Reading creates no jobs. After a successful fetch, call get_research_instructions for serverTimeUtc, submit_product_research and review, then apply_price_refresh. Preserve lastObservedAt and locationId. With priceRefresh.automatic=true, complete this sequence using automatic=true without another application-level confirmation; host approvals still apply.")]
+    [Description("Read up to 50 due targets for an active owned list. Requires research.read and lists.read. " + ResearchWorkflow.RefreshSteps)]
     public Task<ResearchRefreshTask[]> Refresh(string listId, int pageSize = 20, CancellationToken cancellationToken = default) => Safe(async () =>
     {
         var account = McpAccount.Require(context, AiScopes.ResearchRead);
@@ -73,8 +73,19 @@ public sealed class ResearchWriteTools(ResearchService research, IHttpContextAcc
     public Task<McpMutationResult> Submit(ResearchSubmission submission, CancellationToken cancellationToken) =>
         ResearchReadTools.Safe(() => research.SubmitAsync(McpAccount.Require(context, AiScopes.ResearchWrite), submission, cancellationToken));
 
+    [McpServerTool(Name = "refresh_saved_prices", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
+    [Description("Preferred single write for 1–20 saved price tasks. Requires lists.read, research.read and research.write. Use UUID requestId, listId and automatic=true for opt-in, false only with explicit permission. For each observation copy mappingId, locationId and lastObservedAt as expectedObservedAt. Supply actual retailer url, name, packSize, packUnit, count if known (packQuantity), AUD price, factual evidence and just-read serverTimeUtc as observedAt (within 15 minutes). For a branch require StoreSpecific priceScope and matching branch evidence. For failures use task url, issue (retailer_inaccessible or price_unavailable) and brief evidence, omit price and observedAt. Never infer missing evidence. Retry unknown outcomes with identical input and UUID. Only price_refreshed results updated the list.")]
+    public Task<McpMutationResult> RefreshSavedPrices(SavedPriceBatch batch, CancellationToken cancellationToken) =>
+        ResearchReadTools.Safe(() =>
+        {
+            var account = McpAccount.Require(context, AiScopes.ResearchWrite);
+            McpAccount.Require(context, AiScopes.ResearchRead);
+            McpAccount.Require(context, AiScopes.ListsRead);
+            return research.RefreshSavedPricesAsync(account, batch, cancellationToken);
+        });
+
     [McpServerTool(Name = "apply_price_refresh", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Save a reviewed exact-product price refresh for an existing active-list mapping, preserving products, quantities, choices and history. Requires research.write and lists.read. Read tasks, fetch the same product/source/location, submit and review first. If shopping context priceRefresh.automatic=true, call now with automatic=true without asking whether to apply; the server rechecks opt-in and host approvals still apply. Otherwise obtain explicit refresh authorization. Pass task lastObservedAt as expectedObservedAt. Save successful unchanged-price observations too. Retry with identical UUID/payload. Never use add_product_to_list for refreshes.")]
+    [Description("Legacy path for an already reviewed candidate. Prefer refresh_saved_prices for new refresh tasks. Save a reviewed exact-product price refresh for an existing active-list mapping, preserving products, quantities, choices and history. Requires research.write and lists.read. Read tasks, fetch the same product/source/location, submit and review first. If shopping context priceRefresh.automatic=true, call now with automatic=true without asking whether to apply; the server rechecks opt-in and host approvals still apply. Otherwise obtain explicit refresh authorization. Pass task lastObservedAt as expectedObservedAt. Save successful unchanged-price observations too. Retry with identical UUID/payload. Never use add_product_to_list for refreshes.")]
     public Task<McpMutationResult> ApplyPriceRefresh(ResearchPriceRefresh refresh, CancellationToken cancellationToken) =>
         ResearchReadTools.Safe(() => {
             var account = McpAccount.Require(context, AiScopes.ResearchWrite);
