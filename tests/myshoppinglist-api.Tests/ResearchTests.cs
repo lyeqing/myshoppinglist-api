@@ -151,6 +151,48 @@ public sealed class ResearchTests
         await Assert.ThrowsAsync<UserImportException>(() => service.ApplyPriceRefreshAsync(other.Account.Id, request with { RequestId = Guid.NewGuid(), Automatic = false }, default));
     }
 
+    [PostgreSqlFact]
+    public async Task Blocked_page_delays_only_its_owned_mapping_and_legacy_outages_delay_the_retailer()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var owner = app.Client();
+        using var stranger = app.Client();
+        var account = await Register(owner);
+        var other = await Register(stranger);
+        var id = account.Account.Id;
+        var list = account.ShoppingListId!.Value;
+        using var scope = app.Services.CreateScope();
+        var service = scope.ServiceProvider.GetRequiredService<ResearchService>();
+        var initial = Submission();
+        var milk = initial.Candidates[0] with { Key = "milk", Url = "https://www.coles.com.au/product/milk-67890",
+            Identity = new() { Name = "Milk 2L", PackSize = 2000, PackUnit = "mL" }, Tissue = null,
+            Evidence = "Synthetic fixture: Milk 2L, AUD 4.", Price = 4 };
+        var saved = await service.SubmitAsync(id, initial with { Candidates = [initial.Candidates[0], milk] }, default);
+        var review = await service.ReviewAsync(id, Guid.Parse(saved.ResearchJobId!), default);
+        foreach (var candidate in review.Candidates)
+            await service.SelectAsync(id, new(Guid.NewGuid(), candidate.Id, list, 1), default);
+        app.Clock.Now += TimeSpan.FromHours(25);
+        var tasks = await service.RefreshTasksAsync(id, list, 20, default);
+        Assert.Equal(2, tasks.Length);
+        var blocked = tasks.Single(t => t.Url != milk.Url);
+        var issue = new ResearchIssueInput("coles", "retailer_inaccessible", "Page inaccessible", long.Parse(blocked.MappingId));
+        var failure = initial with { RequestId = Guid.NewGuid(), Candidates = [], Issues = [issue] };
+        await Assert.ThrowsAsync<ResearchValidationException>(() => service.SubmitAsync(other.Account.Id, failure, default));
+        await Assert.ThrowsAsync<ResearchValidationException>(() => service.SubmitAsync(id,
+            failure with { Issues = [issue with { Retailer = "aldi" }] }, default));
+        await service.SubmitAsync(id, failure, default);
+        Assert.True((await service.SubmitAsync(id, failure, default)).Replayed);
+        Assert.Equal(milk.Url, Assert.Single(await service.RefreshTasksAsync(id, list, 1, default)).Url);
+        var outage = failure with { RequestId = Guid.NewGuid(), WorkflowVersion = ResearchWorkflow.PreviousVersion,
+            Issues = [issue with { MappingId = null }] };
+        Assert.DoesNotContain("mappingId", System.Text.Json.JsonSerializer.Serialize(outage, PlanJson));
+        await service.SubmitAsync(id, outage, default);
+        Assert.Empty(await service.RefreshTasksAsync(id, list, 20, default));
+        app.Clock.Now += TimeSpan.FromHours(7);
+        Assert.Equal(tasks, await service.RefreshTasksAsync(id, list, 20, default));
+    }
+
     [Fact]
     public void Instructions_publish_supported_issue_codes_and_a_valid_example()
     {

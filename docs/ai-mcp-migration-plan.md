@@ -136,6 +136,21 @@ The earlier audit and proposed refresh policy above are historical design contex
 
 Live acceptance must be repeated independently in Gemini and Claude using an ordinary shopping request and the saved opt-in, with no corrective follow-up or manually supplied source/time. Record successful fetch, post-fetch clock, submitted evidence, `automatic=true` apply receipt and the website's price/date/source. Check a fresh item is skipped and a failed source retains its old date. Keep all live test data. Automated fixtures validate contracts and persistence only; they do not certify provider behavior or retailer access. If a provider needs guidance, report that limitation rather than calling the unattended journey a pass.
 
+### Product-specific access failures, 17 December 2026
+
+Workflow `2026-12-17.1` accepts the refresh task's `mappingId` on a `retailer_inaccessible` issue.
+Submit an empty candidates array when every lookup failed. Continue with other eligible products.
+For an accessible page without a price use `price_unavailable` without a mapping ID.
+An active mapping must belong to the submitting account and match the retailer. Its existing issue
+target stores `mapping:<id>`. An open failure pauses that mapping across locations for the configured
+retry period (six hours by default). An omitted ID retains retailer-wide backoff for outages and
+legacy reports. Previous workflow submissions remain supported and absent IDs are omitted from
+receipt hashing. No migration or rewriting of historical issues is required.
+
+Check with two due products at one retailer. After one blocked page, the other should still be
+available. Check expiry, account isolation and retry receipts in PostgreSQL. On live clients,
+inspect the submitted issue and subsequent task list before claiming provider support.
+
 ## Current client compatibility and limitations
 
 Official documentation checked 14 November 2026. These are documented capabilities, not successful MyShoppingList client tests. Older indexed Developer Mode guidance differs from the current canonical page; record the actual target account/surface when testing.
