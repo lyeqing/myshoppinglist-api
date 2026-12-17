@@ -129,6 +129,57 @@ public sealed class ProductLibraryService(MyShoppingListDbContext db, TimeProvid
         finally { db.ChangeTracker.Clear(); }
     }
 
+    internal static IQueryable<ShoppingListProduct> GenericLines(MyShoppingListDbContext db, long account, long list) =>
+        db.ShoppingListProducts.Where(i => i.ShoppingListId == list && i.ShoppingList.UserAccountId == account &&
+            !i.IsHidden && !i.IsPurchased && i.ResearchGroupId == null && i.PreferredShopId == null &&
+            !i.Product.IsDeleted && i.Product.UserAccountId == account && i.Product.Brand == null && i.Product.Variant == null &&
+            i.Product.PackSize == null && i.Product.PackUnit == null && i.Product.PackQuantity == null &&
+            i.Product.GTIN == null && i.Product.ModelNumber == null && i.Product.ManufacturerPartNumber == null &&
+            !db.ShopProducts.Any(m => m.ProductId == i.ProductId));
+
+    // Called inside the research selection transaction after the account lock.
+    internal async Task<ProductLibraryAddResponse> RepairGenericAsync(long account, ResearchSelection request,
+        Product replacement, string reportedName, Guid groupId, CancellationToken ct)
+    {
+        var list = await db.ShoppingLists.FromSqlInterpolated($"""SELECT * FROM "ShoppingLists" WHERE "Id" = {request.ListId} AND "UserAccountId" = {account} FOR UPDATE""")
+            .SingleOrDefaultAsync(ct);
+        var now = clock.GetUtcNow().UtcDateTime;
+        if (list is null || list.IsArchived || list.ExpiresDate <= now || replacement.UserAccountId != account || replacement.IsDeleted)
+            throw new UserImportException(404, "Choose an active shopping list.");
+        var item = await db.ShoppingListProducts.FromSqlInterpolated($"""SELECT * FROM "ShoppingListProducts" WHERE "Id" = {request.ExistingItemId!.Value} AND "ShoppingListId" = {list.Id} FOR UPDATE""")
+            .Include(i => i.Product).SingleOrDefaultAsync(ct);
+        if (item is null || item.Product.UserAccountId != account || item.Product.IsDeleted)
+            throw new UserImportException(404, "Shopping item not found.");
+        if (item.UpdatedDate != request.ExpectedUpdatedAt || item.Quantity != request.Quantity || item.IsHidden || item.IsPurchased)
+            throw new UserImportException(409, "This item changed. Reload it before choosing a price.");
+        var original = item.Product;
+        var names = new ProductNormalisationService();
+        if (original.Id == replacement.Id || names.Text(original.Name).Length == 0 ||
+            names.Text(original.Name) != names.Text(reportedName) ||
+            !await GenericLines(db, account, list.Id).AnyAsync(i => i.Id == item.Id, ct))
+            throw new UserImportException(409, "Choose the same named product and pack for an unpriced item.");
+        if (await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == list.Id &&
+            (i.ProductId == replacement.Id || i.ResearchGroupId == groupId), ct))
+            throw new UserImportException(409, "This product or group is already on the list. Review it before continuing.");
+        // ProductId is part of an alternate key. Update the locked row directly so
+        // dependent jobs or substitutions block the change instead of cascading deletes.
+        db.Entry(item).State = EntityState.Detached;
+        try
+        {
+            var changed = await db.ShoppingListProducts.Where(i => i.Id == item.Id && i.ShoppingListId == list.Id
+                && i.ProductId == original.Id && i.UpdatedDate == request.ExpectedUpdatedAt)
+                .ExecuteUpdateAsync(set => set.SetProperty(i => i.ProductId, replacement.Id), ct);
+            if (changed != 1) throw new UserImportException(409, "This item changed. Reload before choosing a price.");
+        }
+        catch (Npgsql.PostgresException e) when (e.SqlState is Npgsql.PostgresErrorCodes.ForeignKeyViolation or Npgsql.PostgresErrorCodes.UniqueViolation)
+        {
+            throw new UserImportException(409, "This line has linked activity or a duplicate. Review the list before retrying.");
+        }
+        list.UpdatedDate = now > list.UpdatedDate ? now : list.UpdatedDate.AddTicks(10);
+        await db.SaveChangesAsync(ct);
+        return new(item.Id, false);
+    }
+
     public async Task<ProductLibraryAddResponse> AddGenericAsync(long accountId, long listId, string name, int quantity, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new UserImportException(400, "Enter a product name.");

@@ -10,6 +10,20 @@ namespace myshoppinglist_api.Tests;
 public sealed class AiIntegrationConfigurationTests
 {
     [Fact]
+    public void Priced_add_describes_the_reviewed_path_and_explicit_receipt()
+    {
+        var workflow = Services.ResearchWorkflow.ServerInstructions;
+        Assert.Contains("submit_product_research", workflow);
+        Assert.Contains("get_research_review", workflow);
+        Assert.Contains("add_product_to_list(candidateId)", workflow);
+        var add = typeof(ShoppingListWriteTools).GetMethod(nameof(ShoppingListWriteTools.AddProductToListAsync))!;
+        var description = Assert.Single(add.GetCustomAttributes(typeof(System.ComponentModel.DescriptionAttribute), false)
+            .Cast<System.ComponentModel.DescriptionAttribute>()).Description;
+        Assert.Contains("genericName saves no price", description);
+        Assert.Contains("priceOutcome", description);
+    }
+
+    [Fact]
     public void Explicit_scope_configuration_replaces_defaults_without_appending_duplicate_permissions()
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

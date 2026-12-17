@@ -27,7 +27,9 @@ public sealed record ResearchIssueView(Guid Id, string Retailer, string Code, st
 public sealed record ResearchReview(Guid Id, string Query, string WorkflowVersion, string Status,
     DateTime CreatedAt, ResearchCandidateView[] Candidates, ResearchIssueView[] Issues);
 public sealed record ResearchJobSummary(Guid Id, string Query, string Status, DateTime CreatedAt, int OpenIssues);
-public sealed record ResearchSelection(Guid RequestId, Guid CandidateId, long ListId, int Quantity);
+public sealed record ResearchSelection(Guid RequestId, Guid CandidateId, long ListId, int Quantity,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? ExistingItemId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTime? ExpectedUpdatedAt = null);
 public sealed record ResearchIssueUpdate(Guid RequestId, int ExpectedRevision, string Status, string Reason);
 public sealed record ResearchRefreshTask(string MappingId, string ProductId, string Name, string Retailer,
     string Url, string Reason, DateTime? LastObservedAt, DateTime? DueAt, decimal? PreviousPrice,

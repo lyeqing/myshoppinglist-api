@@ -36,6 +36,8 @@ public sealed class McpShoppingListWriteTests
 
         var addId = Guid.NewGuid().ToString();
         var added = await tool.AddProductToListAsync(addId, created.ListId!, genericName: "Rice", quantity: 2);
+        Assert.Equal("no_price_saved", added.PriceOutcome?.Status);
+        Assert.Equal(2, added.Quantity);
         Assert.True((await tool.AddProductToListAsync(addId, created.ListId!, genericName: "Rice", quantity: 2)).Replayed);
         var item = await f.Db.ShoppingListProducts.AsNoTracking().Include(i => i.Product).SingleAsync(i => i.Id == long.Parse(added.ItemId!));
         Assert.Equal(f.A.Id, item.Product.UserAccountId); Assert.Equal(2, item.Quantity);

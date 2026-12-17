@@ -31,6 +31,93 @@ public sealed class ResearchTests
             "Synthetic fixture: 12 rolls, 180 sheets per roll, 3 ply; reported AUD 10.", DateTimeOffset.UtcNow.AddMinutes(-2),
             10, Tissue: new(12, 180, 3, 100, 100))]);
 
+    [PostgreSqlFact]
+    public async Task Priced_mcp_adds_keep_the_quoted_pack_prices_and_replay_receipts()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var client = app.Client();
+        var session = await Register(client);
+        var account = session.Account.Id;
+        var list = session.ShoppingListId!.Value;
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        var research = scope.ServiceProvider.GetRequiredService<ResearchService>();
+        var context = new HttpContextAccessor { HttpContext = new DefaultHttpContext { User = new ClaimsPrincipal(
+            new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, account.ToString()), new Claim("scope", AiScopes.ListsWrite)], "fixture")) } };
+        var tool = new ShoppingListWriteTools(new(db, app.Clock), new(db, app.Clock), new(db, app.Clock),
+            new(db, app.Clock), db, context, app.Clock, research);
+        foreach (var (name, price, count, code) in new[] { ("La Espanola Extra Virgin Olive Oil 1L", 13m, 2, 12341),
+            ("My Eco Bag Compostable Kitchen Bin Liner Medium 22 Pack", 6.50m, 1, 12342) })
+        {
+            var report = new ResearchCandidateInput("fixture", "coles", $"https://www.coles.com.au/product/fixture-{code}",
+                new() { Name = name }, $"Synthetic {name} AUD {price}", app.Clock.GetUtcNow().AddMinutes(-1), price);
+            var saved = await research.SubmitAsync(account, new(Guid.NewGuid(), name, ResearchWorkflow.Version, [report]), default);
+            var candidate = Assert.Single((await research.ReviewAsync(account, Guid.Parse(saved.ResearchJobId!), default)).Candidates);
+            var uuid = Guid.NewGuid().ToString();
+            Task<McpMutationResult> Add() => tool.AddProductToListAsync(uuid, list.ToString(), quantity: count, candidateId: candidate.Id.ToString());
+            var receipt = await Add();
+            Assert.Equal(price, receipt.PriceOutcome?.Price);
+            Assert.Equal("Coles", receipt.PriceOutcome?.Retailer);
+            Assert.True((await Add()).Replayed);
+        }
+        var detail = await new InStoreShoppingService(db, app.Clock, new()).DetailAsync(account, list, default);
+        Assert.Equal(2, detail!.RemainingCount);
+        Assert.Equal(32.50m, detail.SplitSubtotal);
+    }
+
+    [PostgreSqlFact]
+    public async Task Repair_keeps_the_line_and_replays_the_price_without_changing_other_lists()
+    {
+        await using var isolated = await IsolatedDatabaseScope.CreateAsync();
+        await using var app = new AccountSecurityTests.SecurityFactory();
+        using var client = app.Client();
+        var session = await Register(client);
+        var account = session.Account.Id;
+        var list = session.ShoppingListId!.Value;
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MyShoppingListDbContext>();
+        var service = scope.ServiceProvider.GetRequiredService<ResearchService>();
+        var library = scope.ServiceProvider.GetRequiredService<ProductLibraryService>();
+        var input = Submission();
+        var line = await library.AddGenericAsync(account, list, input.Candidates[0].Identity.Name, 2, default);
+        var second = await new ShoppingListService(db, app.Clock).CreateAsync(account, new("Other list"), null, default);
+        var other = await library.AddGenericAsync(account, second.Id, input.Candidates[0].Identity.Name, 1, default);
+        var original = await db.ShoppingListProducts.SingleAsync(i => i.Id == line.ItemId);
+        original.Notes = "Keep this note";
+        await db.SaveChangesAsync();
+        await db.Entry(original).ReloadAsync();
+        var before = await new InStoreShoppingService(db, app.Clock, new()).DetailAsync(account, list, default);
+        Assert.True(Assert.Single(before!.Items).CanRepairPrice);
+        var saved = await service.SubmitAsync(account, input, default);
+        var candidate = Assert.Single((await service.ReviewAsync(account, Guid.Parse(saved.ResearchJobId!), default)).Candidates);
+        var request = new ResearchSelection(Guid.NewGuid(), candidate.Id, list, 2, line.ItemId, original.UpdatedDate);
+        await Assert.ThrowsAsync<UserImportException>(() => service.SelectAsync(account,
+            request with { ExpectedUpdatedAt = original.UpdatedDate.AddSeconds(-1) }, default));
+        var unrelated = await library.AddGenericAsync(account, list, "Different product 750ml", 2, default);
+        var wrong = await db.ShoppingListProducts.AsNoTracking().SingleAsync(i => i.Id == unrelated.ItemId);
+        await Assert.ThrowsAsync<UserImportException>(() => service.SelectAsync(account, request with {
+            RequestId = Guid.NewGuid(), ExistingItemId = wrong.Id, ExpectedUpdatedAt = wrong.UpdatedDate }, default));
+        Assert.Null((await db.ResearchCandidates.AsNoTracking().SingleAsync(c => c.Id == candidate.Id)).SelectedProductId);
+        var result = await service.SelectAsync(account, request, default);
+        Assert.Equal("repaired", result.Status);
+        Assert.Equal("ai_report_saved", result.PriceOutcome?.Status);
+        Assert.Equal(10m, result.PriceOutcome?.Price);
+        Assert.Equal(2, result.Quantity);
+        Assert.True((await service.SelectAsync(account, request, default)).Replayed);
+        await Assert.ThrowsAsync<McpException>(() => service.SelectAsync(account, request with { Quantity = 3 }, default));
+        Assert.Equal(2, await db.ShoppingListProducts.CountAsync(i => i.ShoppingListId == list));
+        var repaired = await db.ShoppingListProducts.SingleAsync(i => i.Id == line.ItemId);
+        Assert.Equal(line.ItemId, repaired.Id);
+        Assert.Equal("Keep this note", repaired.Notes);
+        Assert.NotEqual(original.ProductId, repaired.ProductId);
+        Assert.Equal(original.ProductId, (await db.ShoppingListProducts.SingleAsync(i => i.Id == other.ItemId)).ProductId);
+        var prices = await new SavedPriceReader(db, app.Clock).ReadAsync(account, [repaired.ProductId], default);
+        Assert.Equal(10m, Assert.Single(prices[repaired.ProductId]).Price);
+        var detail = await new InStoreShoppingService(db, app.Clock, new CatalogueFreshnessService()).DetailAsync(account, list, default);
+        Assert.Equal(20m, detail!.SplitSubtotal);
+    }
+
     [Fact]
     public void Instructions_clock_is_scoped_utc_and_sampled_on_every_call()
     {
@@ -410,11 +497,16 @@ public sealed class ResearchTests
         Assert.Equal(HttpStatusCode.NotFound, (await owner.PostAsJsonAsync("/api/research/select", choice with { RequestId = Guid.NewGuid(), ListId = second.ShoppingListId!.Value })).StatusCode);
         var selected = await Post<McpMutationResult>(owner, "/api/research/select", choice);
         Assert.Equal("added", selected.Status);
+        Assert.Equal("ai_report_saved", selected.PriceOutcome?.Status);
+        Assert.Equal(10m, selected.PriceOutcome?.Price);
+        Assert.True(selected.PriceOutcome?.Selected);
+        Assert.False(selected.PriceOutcome?.Verified);
         Assert.True((await Post<McpMutationResult>(owner, "/api/research/select", choice)).Replayed);
         var item = Assert.Single((await owner.GetFromJsonAsync<ShoppingListItemPage>($"/api/shopping-lists/{first.ShoppingListId}/items"))!.Items);
         Assert.Equal(3, item.Quantity);
         var again = await Post<McpMutationResult>(owner, "/api/research/select", choice with { RequestId = Guid.NewGuid(), Quantity = 7 });
         Assert.Equal("already_on_list", again.Status);
+        Assert.Equal(3, again.Quantity);
         Assert.Equal(3, (await owner.GetFromJsonAsync<ShoppingListItemPage>($"/api/shopping-lists/{first.ShoppingListId}/items"))!.Items.Single().Quantity);
         var issue = review.Issues.First();
         var update = new ResearchIssueUpdate(Guid.NewGuid(), issue.Revision, "CannotVerify", "Source cannot be verified; keep the limitation visible.");

@@ -23,10 +23,14 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
     {
         var lists = await Accessible(accountId).OrderByDescending(l => l.UpdatedDate).ToArrayAsync(token);
         var ids = lists.Select(l => l.Id).ToArray();
-        var items = await db.ShoppingListProducts.AsNoTracking().Where(i => ids.Contains(i.ShoppingListId)
-            && !i.IsHidden && !i.Product.IsDeleted && (i.ResearchGroupId == null || i.IsGroupChoice)
-            && (i.Product.UserAccountId == null || i.Product.UserAccountId == accountId))
-            .Select(i => new { i.ShoppingListId, i.ProductId, i.IsPurchased }).ToArrayAsync(token);
+        var options = await db.ShoppingListProducts.AsNoTracking().Where(i => ids.Contains(i.ShoppingListId)
+            && !i.Product.IsDeleted && (i.Product.UserAccountId == null || i.Product.UserAccountId == accountId))
+            .Select(i => new { i.ShoppingListId, i.ProductId, i.IsPurchased, i.IsHidden, i.ResearchGroupId, i.IsGroupChoice }).ToArrayAsync(token);
+        var items = options.Where(i => !i.IsHidden && (i.ResearchGroupId == null || i.IsGroupChoice)).ToArray();
+        var pending = options.Where(i => i.ResearchGroupId != null)
+            .GroupBy(i => new { i.ShoppingListId, i.ResearchGroupId })
+            .Where(g => !g.Any(i => i.IsGroupChoice) && g.Any(i => !i.IsHidden && !i.IsPurchased))
+            .ToLookup(g => g.Key.ShoppingListId);
         var productIds = items.Select(i => i.ProductId).Distinct().ToArray();
         var mappings = await Mappings(productIds, accountId).ToArrayAsync(token);
         var preferred = await db.UserAccounts.AnyAsync(a => a.Id == accountId && a.CompareOnlyPreferredShops, token);
@@ -38,7 +42,7 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
         return lists.Select(l => new InStoreList(l.Id, l.Name, items.Count(i => i.ShoppingListId == l.Id && !i.IsPurchased),
             preferredRetailers ?? Retailers(mappings.Where(m => items.Any(i => i.ShoppingListId == l.Id && i.ProductId == m.ProductId)))
                 .Concat(items.Where(i => i.ShoppingListId == l.Id).SelectMany(i => suggestions.GetValueOrDefault(i.ProductId, []))
-                    .Select(a => new InStoreRetailer(a.Offer.ShopId, a.Offer.ShopName))).Distinct().OrderBy(s => s.Name).ToArray())).ToArray();
+                    .Select(a => new InStoreRetailer(a.Offer.ShopId, a.Offer.ShopName))).Distinct().OrderBy(s => s.Name).ToArray(), pending[l.Id].Count())).ToArray();
     }
 
     private Task<InStoreRetailer[]> PreferredRetailers(long accountId, CancellationToken token) =>
@@ -60,6 +64,13 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
     private static InStoreRetailer[] Retailers(IEnumerable<ShopProduct> mappings) => mappings
         .Select(m => new InStoreRetailer(m.ShopId, m.Shop.Name)).Distinct().OrderBy(s => s.Name).ToArray();
 
+    private async Task<InStoreItem[]> MarkRepairable(long account, long list, InStoreItem[] rows, CancellationToken ct)
+    {
+        if (!rows.Any(r => !r.Item.IsPurchased && r.Prices.All(p => p.Price == null))) return rows;
+        var ids = await ProductLibraryService.GenericLines(db, account, list).Select(i => i.Id).ToHashSetAsync(ct);
+        return rows.Select(r => r with { CanRepairPrice = ids.Contains(r.Item.Id) && r.Prices.All(p => p.Price == null) }).ToArray();
+    }
+
     public async Task<InStoreDetail?> DetailAsync(long accountId, long listId, CancellationToken token)
     {
         if (await db.ShoppingListProducts.AnyAsync(i => i.ShoppingListId == listId && i.ShoppingList.UserAccountId == accountId && i.ResearchGroupId != null, token))
@@ -67,14 +78,16 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
             var plan = await new ShoppingListService(db, clock).PlanAsync(accountId, listId, token);
             if (plan is null) return null;
             var pending = plan.Items.Where(r => r.ResearchGroup is not null).GroupBy(ShoppingListBasketService.Key)
-                .Count(g => !g.Any(r => r.ResearchGroup!.IsChosen));
+                .Where(g => !g.Any(r => r.ResearchGroup!.IsChosen))
+                .SelectMany(g => g.Where(r => !r.Item.IsHidden && !r.Item.IsPurchased)).ToArray();
             var chosen = plan.Items.Where(r => (r.ResearchGroup is null || r.ResearchGroup.IsChosen) && !r.Item.IsHidden).ToArray();
             var chosenRows = chosen.Select(r => new InStoreItem(r.Item, r.Prices.Where(p => r.ResearchGroup is null || p.ShopId == r.Item.PreferredShopId).Select(p => new InStorePrice(p.ShopId, p.ShopName,
                 p.IncludedInTotal ? p.Price : null, p.Status, p.CheckedDate, p.Multibuy, p.QuantityPrice,
                 Observation: p.Observation, Substitution: p.Substitution)).ToArray(), r.PackAlternatives, r.BrandAlternatives, r.Substitutions)).ToArray();
             var chosenRetailers = plan.Retailers.Select(b => new InStoreRetailer(b.ShopId!.Value, b.Name)).ToArray();
+            chosenRows = await MarkRepairable(accountId, listId, chosenRows, token);
             var summary = Summarize(listId, plan.Name, chosenRetailers, chosenRows);
-            return summary with { StoreContext = plan.StoreContext, PendingGroupChoiceCount = pending };
+            return summary with { StoreContext = plan.StoreContext, PendingGroupChoiceCount = pending.DistinctBy(ShoppingListBasketService.Key).Count(), PendingOptions = pending };
         }
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var list = await Accessible(accountId).SingleOrDefaultAsync(l => l.Id == listId, token);
@@ -120,6 +133,7 @@ public sealed class InStoreShoppingService(MyShoppingListDbContext db, TimeProvi
             retailers = retailers.Concat(rows.SelectMany(r => r.BrandAlternatives ?? []).Select(a => new InStoreRetailer(a.Offer.ShopId, a.Offer.ShopName)))
                 .Concat(rows.SelectMany(r => r.Substitutions ?? []).Select(s => new InStoreRetailer(s.ShopId, s.ShopName)))
                 .Distinct().OrderBy(s => s.Name).ToArray();
+        rows = await MarkRepairable(accountId, listId, rows, token);
         var result = Summarize(list.Id, list.Name, retailers, rows) with { StoreContext = context };
         await transaction.CommitAsync(token);
         return result;

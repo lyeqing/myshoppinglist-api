@@ -1,5 +1,14 @@
 # Account-owned AI connections
 
+## Priced additions and repairs
+
+For products discussed with a price, including before Gemini connected, use real evidence with its original observation time. Submit with `submit_product_research`, inspect `get_research_review`, then call `add_product_to_list` with the customer's chosen `candidateId` and package quantity. Ask before an unpriced fallback. A name alone carries no price. Clients control tool choice and may require renewed discovery or consent.
+
+Read the returned quantity and `priceOutcome.status`. Only `ai_report_saved` confirms a linked AI price. It is an estimate, and `selected` describes the chosen store option, not price verification. `no_price_saved` means this call confirmed no new usable price. `existing_prices_unchanged` leaves existing product prices alone. Older receipts may omit the outcome. Read the list to confirm current prices.
+
+For an explicitly reviewed generic item repair include `existingItemId`, UTC `expectedUpdatedAt` and its unchanged quantity with the priced candidate. Only matching normalized names on active, unmapped generic lines are supported. Use a separate research job for each purchase. Conflicting revisions, existing options or duplicate products require review. Use the existing refresh workflow for mapped products. Reuse identical UUID and inputs on uncertain outcomes.
+
+
 ## Opt-in conversational price refresh (local implementation, 13 December 2026)
 
 The account setting `AutoRefreshAiPrices` defaults to false, including upgraded accounts. Website Settings explicitly opts the user in once; omitted values from older settings clients preserve the saved preference. The preference is returned in `get_shopping_context.priceRefresh`; it does not execute research or grant OAuth scopes. An MCP connection alone cannot start a personal AI conversation. Hosts may still require tool approval or lack browsing, and successful fixtures do not certify Gemini/Claude host behavior.

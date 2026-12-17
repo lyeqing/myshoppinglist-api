@@ -1,5 +1,10 @@
 # AI/MCP migration plan
 
+## Priced selection rollout
+
+Deploy the API before enabling repair links or refreshing MCP discovery. Older servers could interpret a targeted selection as a new addition. Disable repair clients before rolling back. No database changes. Optional null repair fields are omitted from mutation hash inputs, preserving historical selection retries. Existing receipts remain readable. Test with disposable PostgreSQL, then separately authorize a Gemini trial using a test list. Verify the chosen candidate, receipt and list readback. Fixtures cannot establish Gemini tool selection or retailer availability.
+
+
 14 November 2026 · Local implementation delivered in phases; external activation remains open.
 
 ## Saved price refresh (December 2026)

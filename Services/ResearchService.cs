@@ -196,6 +196,9 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
         {
             if (request.RequestId == Guid.Empty || request.CandidateId == Guid.Empty || request.Quantity is < 1 or > 10000)
                 throw new UserImportException(400, "Choose a reviewed candidate, list and a package quantity between 1 and 10000.");
+            if ((request.ExistingItemId is null) != (request.ExpectedUpdatedAt is null) ||
+                request.ExistingItemId is <= 0 || request.ExpectedUpdatedAt is { Kind: not DateTimeKind.Utc })
+                throw new UserImportException(400, "Supply an item ID and its UTC revision together.");
             await ProductService.LockCatalogueAsync(db, ct);
             await db.UserAccounts.FromSqlInterpolated($"""SELECT * FROM "UserAccounts" WHERE "Id" = {account} FOR UPDATE""").SingleAsync(ct);
             await Account(account, ct);
@@ -206,7 +209,10 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             if (candidate.Validation != "AcceptedUnverified") throw new UserImportException(400, "Choose a candidate that passed validation.");
             var report = JsonSerializer.Deserialize<ResearchCandidateInput>(candidate.ReportJson, Json)!;
             if (validator.Validate(report).Length > 0) throw new UserImportException(400, "This candidate is no longer usable. Research it again.");
-            var shop = await db.Shops.SingleAsync(s => s.Code == report.Retailer && s.IsActive, ct);
+            var shop = await db.Shops.SingleOrDefaultAsync(s => s.Code == report.Retailer && s.IsActive, ct)
+                ?? throw new UserImportException(409, "The reported retailer is no longer available.");
+            if (report.ShopLocationId is { } branch && !await db.ShopLocations.AnyAsync(l => l.Id == branch && l.ShopId == shop.Id && l.IsActive, ct))
+                throw new UserImportException(409, "The reported store is no longer available.");
             if (!await ShoppingPreferencesService.AllowsAsync(db, account, shop.Id, ct)) throw new UserImportException(409, "This retailer is no longer enabled.");
             var source = new ExtractedShopProduct { ShopCode = report.Retailer, ProductUrl = new(report.Url), Identity = report.Identity,
                 ShopProductCode = ResearchEvidenceValidator.ProductCode(report.Retailer, new(report.Url)),
@@ -233,7 +239,12 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
             var job = await db.ResearchJobs.SingleAsync(j => j.Id == candidate.ResearchJobId && j.UserAccountId == account, ct);
             job.Status = "Selected";
             await db.SaveChangesAsync(ct);
-            var added = await library.AddOwnedAsync(account, resolved.Product.Id, request.ListId, request.Quantity, ct);
+            var repair = request.ExistingItemId.HasValue;
+            if (repair && (report.Price is null || report.Match is "alternative" or "different_package"))
+                throw new UserImportException(409, "Choose a priced match for this exact item.");
+            var added = repair
+                ? await library.RepairGenericAsync(account, request, resolved.Product, report.Identity.Name, job.Id, ct)
+                : await library.AddOwnedAsync(account, resolved.Product.Id, request.ListId, request.Quantity, ct);
             var item = await db.ShoppingListProducts.SingleAsync(i => i.Id == added.ItemId, ct);
             if (item.ResearchGroupId is null)
             {
@@ -245,8 +256,16 @@ public sealed class ResearchService(MyShoppingListDbContext db, TimeProvider clo
                 item.UpdatedDate = now > item.UpdatedDate ? now : item.UpdatedDate.AddTicks(10);
                 await db.SaveChangesAsync(ct);
             }
-            return new(1, added.AlreadyOnList ? "already_on_list" : "added", request.RequestId.ToString(), false,
-                request.ListId.ToString(CultureInfo.InvariantCulture), added.ItemId.ToString(CultureInfo.InvariantCulture), item.UpdatedDate);
+            var reports = await ReadSelectedReportsAsync(db, account, [item.ProductId], ct);
+            var linked = reports.GetValueOrDefault(item.ProductId)?.FirstOrDefault(r => r.CandidateId == candidate.Id);
+            if (repair && linked?.ReportedPrice is null)
+                throw new UserImportException(409, "This report is not the current saved price. Review the product again.");
+            return new(1, repair ? "repaired" : added.AlreadyOnList ? "already_on_list" : "added", request.RequestId.ToString(), false,
+                request.ListId.ToString(CultureInfo.InvariantCulture), added.ItemId.ToString(CultureInfo.InvariantCulture), item.UpdatedDate,
+                ProductName: resolved.Product.Name, Quantity: item.Quantity,
+                PriceOutcome: new(linked?.ReportedPrice is null ? "no_price_saved" : "ai_report_saved",
+                    shop.Name, linked?.ReportedPrice, linked?.Currency, linked?.ReportedAt,
+                    item.IsGroupChoice && item.PreferredShopId == shop.Id));
         }, ct);
 
     public Task<McpMutationResult> ResolveAsync(long account, Guid id, ResearchIssueUpdate request, CancellationToken ct) =>

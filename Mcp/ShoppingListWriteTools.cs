@@ -46,17 +46,22 @@ public sealed class ShoppingListWriteTools(McpMutationCoordinator commands, Shop
     }
 
     [McpServerTool(Name = "add_product_to_list", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = false, UseStructuredContent = true)]
-    [Description("Add one reviewed candidateId after the customer's choice, an already saved productId, or a genericName to your own list. Supply exactly one. Candidate and generic quantities count packages; saved productId retains the existing quantity-one contract. A product already on the list is returned unchanged; use update_list_item to edit quantity. Candidate prices stay unverified and excluded from totals. Reuse UUID requestId and inputs on retries. Requires lists.write.")]
+    [Description("Add one reviewed candidateId after the customer's choice, an already saved productId, or a genericName to your own list. Supply exactly one. Candidate and generic quantities count packages; saved productId retains the existing quantity-one contract. A product already on the list is returned unchanged; use update_list_item to edit quantity. Chosen AI prices can contribute to estimates only. genericName saves no price and is for intentional unpriced additions only. For previously discussed prices submit and review research first, then use candidateId. For an explicitly authorized exact repair pass existingItemId, its UTC expectedUpdatedAt and unchanged quantity with candidateId. Confirm only the returned priceOutcome. Reuse UUID requestId and inputs on retries. Requires lists.write.")]
     public Task<McpMutationResult> AddProductToListAsync(string requestId, string listId, string? productId = null, string? genericName = null,
-        int quantity = 1, CancellationToken cancellationToken = default, string? candidateId = null)
+        int quantity = 1, CancellationToken cancellationToken = default, string? candidateId = null,
+        string? existingItemId = null, string? expectedUpdatedAt = null)
     {
         var account = McpAccount.Require(context, AiScopes.ListsWrite);
         var request = Request(requestId); var list = Positive(listId);
+        if ((existingItemId is null) != (expectedUpdatedAt is null) || existingItemId != null && candidateId == null)
+            throw new McpException("invalid_arguments");
         if (candidateId is not null)
         {
             if (productId is not null || genericName is not null || research is null) throw new McpException("invalid_arguments");
             return ResearchReadTools.Safe(() => research.SelectAsync(account,
-                new(request, ResearchReadTools.GuidId(candidateId), list, quantity), cancellationToken));
+                new(request, ResearchReadTools.GuidId(candidateId), list, quantity,
+                    existingItemId is null ? null : Positive(existingItemId),
+                    expectedUpdatedAt is null ? null : Timestamp(expectedUpdatedAt)), cancellationToken));
         }
         if ((productId is null) == (genericName is null) || quantity <= 0 || productId is not null && quantity != 1) throw new McpException("invalid_arguments");
         var product = productId is null ? (long?)null : Positive(productId);
@@ -65,7 +70,9 @@ public sealed class ShoppingListWriteTools(McpMutationCoordinator commands, Shop
             var added = product is { } id ? await products.AddAsync(account, id, list, new(account), cancellationToken)
                 : await products.AddGenericAsync(account, list, genericName!, quantity, cancellationToken);
             var item = await Editable(account, list, added.ItemId, cancellationToken);
-            return new(1, added.AlreadyOnList ? "already_on_list" : "added", request.ToString(), false, Id(list), Id(item.Id), item.UpdatedDate);
+            return new(1, added.AlreadyOnList ? "already_on_list" : "added", request.ToString(), false, Id(list), Id(item.Id), item.UpdatedDate,
+                ProductName: item.Product.Name, Quantity: item.Quantity,
+                PriceOutcome: new(product is null ? "no_price_saved" : "existing_prices_unchanged"));
         }, cancellationToken);
     }
 
@@ -108,7 +115,7 @@ public sealed class ShoppingListWriteTools(McpMutationCoordinator commands, Shop
     }
 
     private async Task<myshoppinglist_api.Models.ShoppingListProduct> Editable(long account, long list, long item, CancellationToken ct) =>
-        await db.ShoppingListProducts.AsNoTracking().SingleOrDefaultAsync(i => i.Id == item && i.ShoppingListId == list
+        await db.ShoppingListProducts.AsNoTracking().Include(i => i.Product).SingleOrDefaultAsync(i => i.Id == item && i.ShoppingListId == list
             && i.ShoppingList.UserAccountId == account && !i.ShoppingList.IsArchived && !i.Product.IsDeleted
             && (i.ShoppingList.ExpiresDate == null || i.ShoppingList.ExpiresDate > clock.GetUtcNow().UtcDateTime)
             && (i.Product.UserAccountId == null || i.Product.UserAccountId == account), ct)
