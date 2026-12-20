@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $EUID == 0 && $# == 1 && -f $1 ]]
+if [[ $1 == *.p7m ]]; then
+  echo 'Use verify_backup_restore.ps1 -Package on the protected Windows recovery computer.' >&2
+  exit 2
+fi
 backup=$(readlink -f "$1")
 [[ $backup == /var/backups/myshoppinglist/*.dump || $backup == /var/backups/myshoppinglist/sets/*/database.dump ]]
 # New sets require full integrity evidence; legacy flat dumps retain the old restore-only behavior.
@@ -21,9 +25,15 @@ sudo -n -u postgres pg_restore --exit-on-error --no-owner --no-privileges -d "$n
 if [[ $backup == /var/backups/myshoppinglist/sets/*/database.dump ]]; then
   python3 - "$backup" "$name" <<'PY'
 import json,pathlib,subprocess,sys
-source=pathlib.Path('/usr/local/libexec/myshoppinglist/backup.sh').read_text().split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
-scope={'__name__':'backup_rehearsal'};exec(compile(source,'backup.sh','exec'),scope)
-sql='BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n'+scope['FINGERPRINT_SQL']+'\nCOMMIT;'
+# Historical sets fingerprint only public tables, without the schema field.
+sql=r"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+
+SET LOCAL TIME ZONE 'UTC';
+SELECT format('SELECT json_build_object(''table'',%L,''rows'',count(*),''hash'',md5(COALESCE(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text) COLLATE "C"),''''))) FROM %I.%I t;',tablename,schemaname,tablename)
+FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C"
+\gexec
+
+COMMIT;"""
 r=subprocess.run(['sudo','-n','-u','postgres','psql','-XqAt','-v','ON_ERROR_STOP=1','-d',sys.argv[2]],input=sql,text=True,capture_output=True,check=True,timeout=300)
 actual=[json.loads(line) for line in r.stdout.splitlines() if line.strip()]
 expected=[json.loads(line) for line in pathlib.Path(sys.argv[1]).with_name('tables.jsonl').read_text().splitlines()]

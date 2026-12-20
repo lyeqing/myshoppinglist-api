@@ -49,7 +49,8 @@ bundle=$(readlink -f "$1")
 exec 9>/run/lock/myshoppinglist-deploy.lock
 flock -w 300 9
 [[ -f /etc/myshoppinglist/migration.env ]]
-/usr/local/libexec/myshoppinglist/backup.sh
+sealed=$(/usr/local/libexec/myshoppinglist/backup.sh)
+python3 -I -B /usr/local/libexec/myshoppinglist/backup-format.py "$sealed"
 # Load systemd-compatible environment without executing it as shell code.
 # Owner/migration connection is provided privately, not as a command argument.
 systemd-run --quiet --wait --collect --service-type=exec --uid=msl-api --gid=msl-api \

@@ -1,5 +1,120 @@
-param([Parameter(Mandatory=$true)][string]$PostgresBin)
+param([Parameter(Mandatory=$true)][string]$PostgresBin, [string]$Package)
 $ErrorActionPreference='Stop'
+if ($Package) {
+    $recovery = @'
+import sys, os, io, tarfile, json, secrets, tempfile, subprocess, socket, pathlib, re, hashlib, ssl
+from pathlib import Path
+
+root = Path(sys.argv[2])
+bin = Path(sys.argv[1]).resolve(strict=True)
+env = {k:v for k,v in os.environ.items() if not k.upper().startswith('PG')}
+env.update(PGHOST='127.0.0.1',PGUSER='rehearsal',PGDATABASE='postgres',
+           PGPASSWORD=secrets.token_urlsafe(40),PGCLIENTENCODING='UTF8',PGCONNECT_TIMEOUT='5')
+def run(exe, *args, data=None, timeout=120):
+    return subprocess.run([bin / (exe+'.exe'), *args], input=data,
+        stdin=subprocess.DEVNULL if data is None else None, stdout=subprocess.DEVNULL if exe == 'pg_ctl' else subprocess.PIPE,
+        stderr=subprocess.DEVNULL, env=env, check=True, timeout=timeout).stdout
+def sql(statement):
+    return run('psql','-XqAtw','-v','ON_ERROR_STOP=1',data=statement.encode()).decode().strip()
+def require(test):
+    if not test:
+        raise ValueError()
+def check_config(data):
+    paths = set()
+    count = 0
+    size = 0
+    cert = False
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r|gz') as tar:
+        for item in tar:
+            path = pathlib.PurePosixPath(item.name)
+            size += item.size
+            require(item.name == str(path) and '..' not in path.parts and '\\' not in item.name
+                    and path not in paths and len(paths) < 2048 and size < 32*1024**2
+                    and (path.is_relative_to('etc/myshoppinglist') or path.is_relative_to('var/lib/myshoppinglist/keys'))
+                    and (item.isdir() or item.type in (b'0', b'\0')))
+            paths.add(path)
+            if item.isdir():
+                continue
+            if item.name == 'etc/myshoppinglist/backup-recipient.pem':
+                cert = ssl.PEM_cert_to_DER_cert(tar.extractfile(item).read().decode().strip()) == ssl.PEM_cert_to_DER_cert((root/'backup-recipient.pem').read_text().strip())
+            if path.parent == pathlib.PurePosixPath('var/lib/myshoppinglist/keys') and re.fullmatch(r'key-[a-f0-9-]{36}\.xml',path.name):
+                import xml.etree.ElementTree as xml
+                key = xml.fromstring(tar.extractfile(item).read())
+                require(key.tag == 'key' and key.get('id') == path.stem[4:])
+                count += 1
+    require(cert and count and pathlib.PurePosixPath('etc/myshoppinglist/backend.env') in paths)
+    return count
+def recover():
+    require(run('pg_restore','--version').split()[2].startswith(b'18.'))
+    with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read(268435457)),mode='r:') as tar:
+        expected = [json.loads(line) for line in tar.extractfile('tables.jsonl').read().splitlines()]
+        keys = check_config(tar.extractfile('keys-config.tgz').read())
+        dump = tar.extractfile('database.dump').read()
+    require(expected)
+    query = r"""
+SET LOCAL TIME ZONE 'UTC';
+SELECT format('SELECT json_build_object(''schema'',%L,''table'',%L,''rows'',count(*),''hash'',md5(COALESCE(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text) COLLATE "C"),''''))) FROM %I.%I t;',schemaname,tablename,schemaname,tablename)
+FROM pg_tables WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema' ORDER BY schemaname COLLATE "C", tablename COLLATE "C"
+\gexec
+"""
+    if 'schema' not in expected[0]:
+        query = query.replace("''schema'',%L,", '').replace('schemaname,tablename,schemaname,tablename','tablename,schemaname,tablename').replace("schemaname !~ '^pg_' AND schemaname <> 'information_schema'", "schemaname='public'")
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        env['PGPORT'] = str(sock.getsockname()[1])
+    work = Path(tempfile.mkdtemp(dir=root,prefix='.restore-'))
+    cluster = work / 'cluster'
+    try:
+        (work/'pass').write_text(env['PGPASSWORD']+'\n')
+        run('initdb','-D',cluster,'-U','rehearsal','--auth=scram-sha-256','--pwfile='+str(work/'pass'),'--locale=C','-E','UTF8')
+        (work/'pass').unlink()
+        run('pg_ctl','-D',cluster,'-l',work/'server.log','-o','-h 127.0.0.1 -p '+env['PGPORT'],'-w','start')
+        require(Path(sql('show data_directory;')).resolve() == cluster.resolve())
+        run('pg_restore','-w','--exit-on-error','--no-owner','--no-privileges','-d','postgres',data=dump, timeout=600)
+        actual = [json.loads(row) for row in sql('BEGIN READ ONLY;\n'+query+'\nCOMMIT;').splitlines()]
+        require(actual == expected)
+        migrations = int(sql('SELECT count(*) FROM "__EFMigrationsHistory";'))
+        print('Verified tables=%d rows=%d migrations=%d key_files=%d' % (len(actual),sum(r['rows'] for r in actual),migrations,keys))
+    finally:
+        if (cluster/'postmaster.pid').exists():
+            run('pg_ctl','-D',cluster,'-m','fast','-w','stop')
+        require(work.resolve().parent == root.resolve() and work.name.startswith('.restore-') and not (cluster/'postmaster.pid').exists())
+        import shutil
+        shutil.rmtree(work)
+try:
+    recover()
+except Exception as error:
+    line = error.__traceback__
+    while line.tb_next and line.tb_next.tb_frame.f_code.co_filename == '<string>':
+        line = line.tb_next
+    if isinstance(error,subprocess.CalledProcessError):
+        print('Failed utility',Path(error.cmd[0]).name,error.returncode)
+    print('Rehearsal failed at check',line.tb_lineno,type(error).__name__)
+    sys.exit(1)
+'@
+    $action = {
+        param([byte[]]$Archive)
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = (Get-Command python.exe | Select-Object -First 1).Source
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($recovery))
+        $info.Arguments = '-I -B -c "import base64;exec(base64.b64decode(''' + $encoded + '''))" "' + $PostgresBin + '" "D:\Backups\MyShoppingList"'
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $proc = [Diagnostics.Process]::Start($info)
+        try {
+            $proc.StandardInput.BaseStream.Write($Archive,0,$Archive.Length)
+            $proc.StandardInput.BaseStream.Close()
+            $proc.StandardOutput.ReadToEnd()
+            $proc.WaitForExit()
+            if ($proc.ExitCode) { throw 'Isolated restore failed. Check protected temporary directory.' }
+        } finally { $proc.Dispose() }
+    }
+    & (Join-Path $PSScriptRoot 'pull_production_backups.ps1') -VerifyOnly $Package -VerifiedAction $action
+    return
+}
+
 # This rehearsal is deliberately restricted to the dedicated local test instance.
 if($env:PGHOST -ne '127.0.0.1' -or $env:PGPORT -ne '55432' -or $env:PGDATABASE -notmatch '^MyShoppingList.*Test$' -or -not $env:PGPASSWORD -or -not $env:MYSHOPPINGLIST_TEST_CONNECTION){throw 'Select the isolated local test database and PG credentials first.'}
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path

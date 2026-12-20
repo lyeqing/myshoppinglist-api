@@ -11,7 +11,7 @@ import sys
 import time
 
 STATE = Path('/var/lib/myshoppinglist/monitor/incidents.sqlite3')
-SIGNALS = {'website', 'api', 'database', 'disk', 'memory', 'services', 'certificate', 'backup', 'backup_job', 'monitor_job', 'notification_test'}
+SIGNALS = {'website', 'api', 'database', 'disk', 'memory', 'services', 'certificate', 'backup', 'backup_job', 'monitor_job', 'notification_test', 'integrity', 'recipient', 'windows', 'retention'}
 
 def observe(states, path=STATE, now=None):
     now = time.time() if now is None else now
@@ -22,20 +22,31 @@ def observe(states, path=STATE, now=None):
         db.execute('CREATE TABLE IF NOT EXISTS incidents (name TEXT PRIMARY KEY, healthy INTEGER NOT NULL, changed REAL NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, name TEXT NOT NULL, healthy INTEGER NOT NULL, created REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, sent INTEGER NOT NULL DEFAULT 0)')
         db.execute('BEGIN IMMEDIATE')
-        for name, healthy in states.items():
-            healthy = int(bool(healthy))
-            old = db.execute('SELECT healthy FROM incidents WHERE name=?', (name,)).fetchone()
-            if (old is None and not healthy) or (old and old[0] != healthy):
+        for table in ('incidents', 'outbox'):
+            if 'severity' not in {r[1] for r in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN severity TEXT NOT NULL DEFAULT 'CRITICAL'")
+                db.execute(f"UPDATE {table} SET severity='OK' WHERE healthy=1")
+        for name, value in states.items():
+            level = ('OK' if value else 'CRITICAL') if isinstance(value, bool) else value
+            if level not in ('OK','WARNING','CRITICAL'):
+                raise ValueError('Unknown severity')
+            healthy = int(level == 'OK')
+            old = db.execute('SELECT severity,changed FROM incidents WHERE name=?', (name,)).fetchone()
+            repeat = old and not healthy and old[0] == level and now - old[1] >= 86400
+            if repeat and db.execute('SELECT 1 FROM outbox WHERE name=? AND sent=0', (name,)).fetchone():
+                continue
+            if (old is None and not healthy) or (old and old[0] != level) or repeat:
                 # A flapping signal must not generate unbounded queued mail while SMTP is down.
                 queued = db.execute('SELECT count(*) FROM outbox WHERE name=? AND sent=0', (name,)).fetchone()[0]
                 if queued >= 20:
                     # Keep the opening signal and latest observed state, in that order.
                     db.execute('DELETE FROM outbox WHERE name=? AND sent=0 AND id!=(SELECT min(id) FROM outbox WHERE name=? AND sent=0)', (name, name))
-                db.execute('INSERT INTO outbox(name,healthy,created,due) VALUES(?,?,?,?)', (name, healthy, now, now))
-            db.execute('INSERT INTO incidents VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET healthy=excluded.healthy,changed=CASE WHEN incidents.healthy!=excluded.healthy THEN excluded.changed ELSE incidents.changed END', (name, healthy, now))
+                db.execute('INSERT INTO outbox(name,healthy,created,due,severity) VALUES(?,?,?,?,?)', (name, healthy, now, now, level))
+            if not old or old[0] != level or repeat:
+                db.execute('INSERT OR REPLACE INTO incidents(name,healthy,changed,severity) VALUES(?,?,?,?)', (name, healthy, now, level))
         db.execute('DELETE FROM outbox WHERE sent=1 AND created<?', (now - 30 * 86400,))
 
-def smtp_send(name, healthy):
+def smtp_send(name, healthy, level='CRITICAL'):
     if name not in SIGNALS:
         raise ValueError('Unknown monitoring signal')
     host, user, password = (os.environ.get('MSL_SMTP_' + key, '') for key in ('HOST', 'USERNAME', 'PASSWORD'))
@@ -43,7 +54,9 @@ def smtp_send(name, healthy):
         raise ValueError('SMTP not configured')
     message = EmailMessage()
     message['From'], message['To'] = 'noreply@myshoppinglist.win', 'dev@myshoppinglist.win'
-    state = 'RECOVERED' if healthy else 'FAILED'
+    state = 'RECOVERED' if healthy else level
+    if name == 'notification_test':
+        state = 'TEST ' + state
     message['Subject'] = f'MyShoppingList VPS: {name} {state}'
     message.set_content(f'Signal: {name}\nState: {state}\nCheck the protected production runbook and current host state.\nNo customer data is included.\n' + ('This is an explicitly requested preparation test.\n' if name == 'notification_test' else ''))
     with smtplib.SMTP(host, 587, timeout=15) as smtp:
@@ -59,15 +72,18 @@ def deliver(path=STATE, sender=smtp_send, now=None):
         for _ in range(5):
             db.execute('BEGIN IMMEDIATE')
             # Preserve transition order per signal, including during SMTP outages.
-            row = db.execute('SELECT o.id,o.name,o.healthy,o.attempts FROM outbox o WHERE o.sent=0 AND o.due<=? AND NOT EXISTS (SELECT 1 FROM outbox earlier WHERE earlier.name=o.name AND earlier.id<o.id AND earlier.sent=0) ORDER BY o.id LIMIT 1', (now,)).fetchone()
+            row = db.execute('SELECT o.id,o.name,o.healthy,o.attempts,o.severity FROM outbox o WHERE o.sent=0 AND o.due<=? AND NOT EXISTS (SELECT 1 FROM outbox earlier WHERE earlier.name=o.name AND earlier.id<o.id AND earlier.sent=0) ORDER BY o.id LIMIT 1', (now,)).fetchone()
             if row is None:
                 db.commit()
                 break
-            ident, name, healthy, attempts = row
+            ident, name, healthy, attempts, level = row
             db.execute('UPDATE outbox SET attempts=attempts+1,due=? WHERE id=?', (now + 900, ident))
             db.commit()
             try:
-                sender(name, bool(healthy))
+                if level == 'WARNING':
+                    sender(name, False, level)
+                else:
+                    sender(name, bool(healthy))
             except Exception:
                 continue
             db.execute('UPDATE outbox SET sent=1 WHERE id=?', (ident,))

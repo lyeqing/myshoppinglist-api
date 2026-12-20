@@ -1,2 +1,3 @@
+# Allowed commands: list, checksum STAMP, fetch STAMP, ack STAMP SHA256 (latest verified ciphertext only).
 # Separate backup-only key; never reuse a deployment or personal SSH key.
 restrict,command="/usr/local/libexec/myshoppinglist/export-backup.py" ssh-ed25519 REPLACE_PUBLIC_KEY myshoppinglist-backup-pull

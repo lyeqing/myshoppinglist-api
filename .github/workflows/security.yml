@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 jobs:
+  backup-pull:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - shell: powershell
+        run: ./tools/operations/test_production_backup_pull.ps1
   api:
     runs-on: ubuntu-latest
     timeout-minutes: 30

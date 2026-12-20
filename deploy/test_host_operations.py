@@ -25,6 +25,7 @@ def module(name):
 def backup_module():
     source = (ROOT / 'backup.sh').read_text().split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
     result = types.ModuleType('host_backup')
+    result.__file__ = str(ROOT / 'backup.sh')
     exec(compile(source, 'backup.sh', 'exec'), result.__dict__)
     return result
 
@@ -163,7 +164,8 @@ class RetentionTests(unittest.TestCase):
             for days in range(40):
                 date = dt.datetime(2026, 10, 20) + dt.timedelta(days=days)
                 stamp = date.strftime('%Y%m%dT%H%M%SZ')
-                fixture(root, stamp)
+                from test_encrypted_backups import sealed_fixture
+                sealed_fixture(root, stamp)
                 backup.retain(root, stamp)
             self.assertEqual(len(list((root / 'daily').iterdir())), 7)
             self.assertEqual(len(list((root / 'weekly').iterdir())), 4)
@@ -185,7 +187,7 @@ class RetentionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t); old = root / 'last-success.json'; old.write_text('previous')
             fixture(root)
-            with patch.object(backup.subprocess, 'Popen', side_effect=RuntimeError('fixture failure')):
+            with patch.object(backup, 'workspace', side_effect=RuntimeError('fixture failure')), patch.object(backup, 'formats'), patch.object(backup.subprocess, 'run'):
                 with self.assertRaises(RuntimeError): backup.backup(root)
             self.assertEqual(old.read_text(), 'previous')
             self.assertEqual(len(list((root / 'sets').iterdir())), 1)
@@ -254,7 +256,7 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(args[:5], ['runuser', '-u', 'postgres', '--', 'psql'])
             self.assertEqual(args[-1], 'BEGIN READ ONLY; SELECT 1; ROLLBACK;')
             return subprocess.CompletedProcess(args, result[0], result[1], '')
-        with patch.object(m, 'command', side_effect=probe), patch.object(m, 'https', return_value=True), patch.object(m, 'certificates_ok', return_value=True), patch.object(m, 'backup_ok', return_value=True), patch.object(m.Path, 'read_text', return_value='MemTotal: 1000 kB\nMemAvailable: 500 kB'):
+        with patch.object(m, 'locked_signals', return_value={}), patch.object(m, 'command', side_effect=probe), patch.object(m, 'https', return_value=True), patch.object(m, 'certificates_ok', return_value=True), patch.object(m, 'backup_ok', return_value=True), patch.object(m.Path, 'read_text', return_value='MemTotal: 1000 kB\nMemAvailable: 500 kB'):
             for result, healthy in [((0, '1\n'), True), ((1, ''), False), ((0, ''), False)]:
                 self.assertEqual(m.collect()['database'], healthy)
 

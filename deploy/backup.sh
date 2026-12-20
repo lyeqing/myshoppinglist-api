@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 exec 8>/run/lock/myshoppinglist-backup.lock
 flock -w 300 8
-python3 - <<'PY'
+python3 -I -B - <<'PY'
 import datetime as dt
 import hashlib
 import json
@@ -18,8 +18,8 @@ STAMP = re.compile(r'[0-9]{8}T[0-9]{6}Z')
 FILES = ('database.dump', 'keys-config.tgz', 'tables.jsonl')
 FINGERPRINT_SQL = r"""
 SET LOCAL TIME ZONE 'UTC';
-SELECT format('SELECT json_build_object(''table'',%L,''rows'',count(*),''hash'',md5(COALESCE(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text) COLLATE "C"),''''))) FROM %I.%I t;',tablename,schemaname,tablename)
-FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C"
+SELECT format('SELECT json_build_object(''schema'',%L,''table'',%L,''rows'',count(*),''hash'',md5(COALESCE(string_agg(md5(to_jsonb(t)::text),'''' ORDER BY md5(to_jsonb(t)::text) COLLATE "C"),''''))) FROM %I.%I t;',schemaname,tablename,schemaname,tablename)
+FROM pg_tables WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema' ORDER BY schemaname COLLATE "C", tablename COLLATE "C"
 \gexec
 """
 
@@ -58,15 +58,31 @@ def retain(root, stamp):
         if STAMP.fullmatch(old.name) and old.name not in referenced:
             if old.is_symlink() or not old.is_dir():
                 raise RuntimeError('Unexpected backup set; refusing cleanup')
-            shutil.rmtree(old)
-    # Historical flat backups are never deleted by this policy.
-    exports = root / 'exports'
-    if exports.exists():
-        for p in exports.iterdir():
-            if re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[a-f0-9]{64}\.p7m', p.name) and p.name[:16] not in referenced:
-                if p.is_symlink() or not p.is_file():
-                    raise RuntimeError('Unexpected export; refusing cleanup')
-                p.unlink()
+            # Legacy sets and cached exports are preserved even after reference expiry.
+            if (old / 'metadata.json').is_file():
+                formats().validate_sealed(old, old.name)
+                shutil.rmtree(old)
+
+def formats():
+    import importlib.util
+    path = Path('/usr/local/libexec/myshoppinglist/backup-format.py')
+    if globals().get('__file__') not in (None, '<stdin>'):
+        path = Path(__file__).with_name('backup-format.py')
+    spec = importlib.util.spec_from_file_location('backup_format', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def workspace():
+    if subprocess.check_output(['findmnt','-n','-o','FSTYPE','-T','/run'], timeout=10).strip() != b'tmpfs':
+        raise RuntimeError('Volatile staging unavailable')
+    size = int(subprocess.check_output(['sudo','-n','-u','postgres','psql','-XAtd','MyShoppingList',
+                                        '-c','SELECT pg_database_size(current_database())'], timeout=30))
+    config = sum(p.stat().st_size for base in ('/etc/myshoppinglist','/var/lib/myshoppinglist/keys')
+                 for p in Path(base).rglob('*') if p.is_file())
+    if shutil.disk_usage('/run').free < 2 * (size + config) + 64 * 1024**2:
+        raise RuntimeError('Insufficient staging space')
+    return Path(tempfile.mkdtemp(prefix='myshoppinglist-backup-', dir='/run'))
 
 def backup(root=Path('/var/backups/myshoppinglist')):
     if root.is_symlink() or (root / 'sets').is_symlink():
@@ -77,7 +93,11 @@ def backup(root=Path('/var/backups/myshoppinglist')):
     destination = root / 'sets' / stamp
     if destination.exists():
         raise RuntimeError('Backup set already exists')
-    stage = Path(tempfile.mkdtemp(prefix='.backup-', dir=root))
+    fmt = formats()
+    recipient = fmt.fingerprint(fmt.CERTIFICATE)
+    subprocess.run(['openssl','x509','-in',str(fmt.CERTIFICATE),'-noout','-checkend','0'],
+                   check=True, timeout=10, stdout=subprocess.DEVNULL)
+    stage = workspace()
     keeper = None
     try:
         # Both dump and fingerprints use the same exported MVCC snapshot.
@@ -103,12 +123,20 @@ def backup(root=Path('/var/backups/myshoppinglist')):
         subprocess.run(['tar', '-czf', str(stage / 'keys-config.tgz'), '-C', '/', 'etc/myshoppinglist', 'var/lib/myshoppinglist/keys'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
         manifest = {'version': 1, 'stamp': stamp, 'files': {name: checksum(stage / name) for name in FILES}}
         (stage / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n')
-        stage.rename(destination)
+        with tempfile.TemporaryDirectory(prefix='.sealed-', dir=root) as temp:
+            sealed = Path(temp)
+            package = sealed / 'backup.p7m'
+            fmt.seal(stage, package, fmt.CERTIFICATE)
+            sha = checksum(package)
+            fmt.atomic(sealed / 'metadata.json', {'version': 2, 'stamp': stamp, 'recipient': recipient, 'sha256': sha})
+            (sealed / 'SHA256SUMS').write_text(sha + '  backup.p7m\n')
+            fmt.validate_sealed(sealed, stamp, fmt.fingerprint(fmt.CERTIFICATE))
+            sealed.rename(destination)
         retain(root, stamp)
         success = root / '.last-success-new'
         success.write_text(json.dumps({'stamp': stamp, 'completed_at': dt.datetime.now(dt.timezone.utc).isoformat()}) + '\n')
         success.replace(root / 'last-success.json')
-        print(destination / 'database.dump', flush=True)
+        print(destination / 'backup.p7m', flush=True)
     finally:
         if keeper and keeper.poll() is None:
             keeper.kill()

@@ -1,3 +1,4 @@
 msl-backup-pull ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/export-backup.py list
 msl-backup-pull ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/export-backup.py fetch *
 msl-backup-pull ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/export-backup.py checksum *
+msl-backup-pull ALL=(root) NOPASSWD: /usr/local/libexec/myshoppinglist/export-backup.py ack

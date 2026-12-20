@@ -5,9 +5,80 @@ param(
     [string]$IdentityFile,
     [string]$KnownHostsFile,
     [switch]$Initialize,
-    [string]$Decrypt
+    [string]$Decrypt,
+    [string]$VerifyOnly,
+    [scriptblock]$VerifiedAction
 )
 $ErrorActionPreference = 'Stop'
+function Test-BackupArchive([byte[]]$Bytes, [string]$Stamp) {
+    # Isolated Python reads an in-memory tar. No member is extracted to a path.
+    $code = @'
+import hashlib, io, json, sys, tarfile
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError()
+    return dict(pairs)
+def verify():
+    data = sys.stdin.buffer.read(268435457)
+    if len(data) > 268435456:
+        return False
+    names = {'database.dump','keys-config.tgz','tables.jsonl'}
+    hashes = {}
+    manifest = None
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
+        for item in tar:
+            if item.type not in (b'0',b'\0') or item.sparse or not 0 < item.size <= len(data):
+                return False
+            if item.name == 'manifest.json' and manifest is None and item.size < 8192:
+                manifest = json.loads(tar.extractfile(item).read(), object_pairs_hook=unique)
+            elif item.name in names and item.name not in hashes:
+                hashes[item.name] = hashlib.file_digest(tar.extractfile(item), 'sha256').hexdigest()
+            else:
+                return False
+        if any(data[tar.offset:]):
+            return False
+    return (set(hashes) == names and manifest == {'version':1,'stamp':sys.argv[1],'files':hashes})
+sys.exit(0 if verify() else 1)
+'@
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = (Get-Command python.exe | Select-Object -First 1).Source
+    $info.Arguments = '-I -B -c "' + $code + '" ' + $Stamp
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($info)
+    try {
+        $errors = $proc.StandardError.ReadToEndAsync()
+        $proc.StandardInput.BaseStream.Write($Bytes,0,$Bytes.Length)
+        $proc.StandardInput.BaseStream.Close()
+        if (-not $proc.WaitForExit(60000) -or $proc.ExitCode -ne 0) { throw 'Backup archive integrity check failed.' }
+    } finally {
+        if (-not $proc.HasExited) { $proc.Kill() }
+        $proc.Dispose()
+    }
+}
+
+function Read-Bounded([IO.Stream]$Source, [IO.Stream]$Sink, [long]$Limit) {
+    $buffer = New-Object byte[] 65536
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $total = 0L
+    while ($true) {
+        $read = $Source.ReadAsync($buffer,0,$buffer.Length)
+        if (-not $read.Wait(60000) -or $timer.Elapsed.TotalMinutes -gt 10) { throw 'Backup download timed out.' }
+        if (!$read.Result) { break }
+        $total += $read.Result
+        if ($total -gt $Limit) { throw 'Backup response too large.' }
+        $Sink.Write($buffer,0,$read.Result)
+    }
+}
+
+function Assert-Receipt([string]$Stamp,[string]$Hash,[string]$Reply) {
+    if ($Stamp -cnotmatch '^[0-9]{8}T[0-9]{6}Z\z' -or $Hash -cnotmatch '^[a-f0-9]{64}\z' -or $Reply.Trim() -cne 'ok') {
+        throw 'Backup acknowledgement refused.'
+    }
+}
+
 Add-Type -AssemblyName System.Security
 $root = [IO.Path]::GetFullPath($Destination)
 if (-not (Test-Path -LiteralPath $root)) { $null = New-Item -ItemType Directory -Path $root }
@@ -39,36 +110,22 @@ try {
     $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$thumb"
     if (-not $cert.HasPrivateKey) { throw 'Recovery private key unavailable to this Windows user.' }
     function Verify-Package([string]$Package, [string]$ExpectedStamp) {
-        # Decrypt only inside the owner-protected destination. Never extract archive paths.
-        $temporary = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.verify.tar')
-        try {
-            $cms = New-Object Security.Cryptography.Pkcs.EnvelopedCms
-            $cms.Decode([IO.File]::ReadAllBytes($Package))
-            $certs = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
-            $null = $certs.Add($cert)
-            $cms.Decrypt($certs)
-            [IO.File]::WriteAllBytes($temporary, $cms.ContentInfo.Content)
-            $members = @(& tar.exe -tf $temporary)
-            if ($LASTEXITCODE -ne 0 -or $members.Count -ne 4 -or (@($members | Sort-Object) -join ',') -ne 'database.dump,keys-config.tgz,manifest.json,tables.jsonl') { throw 'Invalid backup archive members.' }
-            $manifest = (& tar.exe -xOf $temporary manifest.json) -join "`n" | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or $manifest.version -ne 1 -or $manifest.stamp -ne $ExpectedStamp -or (@($manifest.files.PSObject.Properties.Name | Sort-Object) -join ',') -ne 'database.dump,keys-config.tgz,tables.jsonl') { throw 'Invalid backup manifest.' }
-            foreach ($name in @('database.dump', 'keys-config.tgz', 'tables.jsonl')) {
-                $expectedHash = [string]$manifest.files.$name
-                if ($expectedHash -notmatch '^[a-f0-9]{64}$') { throw 'Invalid manifest checksum.' }
-                $info = New-Object Diagnostics.ProcessStartInfo
-                $info.FileName = (Get-Command tar.exe).Source
-                $info.Arguments = '-xOf "' + $temporary + '" ' + $name
-                $info.UseShellExecute = $false; $info.CreateNoWindow = $true
-                $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
-                $process = New-Object Diagnostics.Process; $process.StartInfo = $info
-                $null = $process.Start(); $errors = $process.StandardError.ReadToEndAsync()
-                $sha = [Security.Cryptography.SHA256]::Create()
-                try { $hash = ([BitConverter]::ToString($sha.ComputeHash($process.StandardOutput.BaseStream))).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
-                if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'Archive verification timed out.' }
-                if ($process.ExitCode -ne 0 -or $hash -ne $expectedHash) { throw 'Backup member integrity check failed.' }
-                $process.Dispose()
-            }
-        } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary } }
+        $file = Get-Item -LiteralPath $Package
+        if ($file.Length -gt 256MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe package.' }
+        $cms = New-Object Security.Cryptography.Pkcs.EnvelopedCms
+        $cms.Decode([IO.File]::ReadAllBytes($Package))
+        $certs = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+        $null = $certs.Add($cert)
+        $cms.Decrypt($certs)
+        Test-BackupArchive $cms.ContentInfo.Content $ExpectedStamp
+        if ($VerifyOnly -and $VerifiedAction) { & $VerifiedAction $cms.ContentInfo.Content }
+    }
+    if ($VerifyOnly) {
+        $path = [IO.Path]::GetFullPath($VerifyOnly)
+        if ([IO.Path]::GetDirectoryName($path) -ne $root -or [IO.Path]::GetFileName($path) -cnotmatch '^[0-9]{8}T[0-9]{6}Z\.p7m\z') { throw 'Select a protected backup.' }
+        if ((Get-FileHash -LiteralPath $path).Hash -ne ([IO.File]::ReadAllText($path+'.sha256') -split ' ')[0]) { throw 'Local checksum mismatch.' }
+        Verify-Package $path ([IO.Path]::GetFileNameWithoutExtension($path))
+        return
     }
     if ($Decrypt) {
         $path = [IO.Path]::GetFullPath($Decrypt)
@@ -92,7 +149,7 @@ try {
         foreach ($p in @($IdentityFile, $KnownHostsFile)) { if ($p.Contains('"') -or $p.Contains("`n") -or $p.Contains("`r")) { throw 'Invalid SSH path.' } }
         $info = New-Object Diagnostics.ProcessStartInfo
         $info.FileName = (Get-Command ssh.exe).Source
-        $info.Arguments = '-T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i "' + $IdentityFile + '" -o "UserKnownHostsFile=' + $KnownHostsFile + '" msl-backup-pull@139.99.238.160 "' + $Command + '"'
+        $info.Arguments = '-T -o ClearAllForwardings=yes -o ForwardAgent=no -o UpdateHostKeys=no -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i "' + $IdentityFile + '" -o "UserKnownHostsFile=' + $KnownHostsFile + '" msl-backup-pull@139.99.238.160 "' + $Command + '"'
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardOutput = $true
@@ -101,22 +158,27 @@ try {
         $process.StartInfo = $info
         $null = $process.Start()
         $errors = $process.StandardError.ReadToEndAsync()
-        if ($OutputFile) {
-            $stream = [IO.File]::Open($OutputFile, 'CreateNew', 'Write', 'None')
-            try { $copy = $process.StandardOutput.BaseStream.CopyToAsync($stream); if (-not $copy.Wait(600000)) { $process.Kill(); throw 'Backup download timed out.' } } finally { $stream.Dispose() }
-            $text = $null
-        } else {
-            $read = $process.StandardOutput.ReadToEndAsync()
-            if (-not $read.Wait(600000)) { $process.Kill(); throw 'Backup request timed out.' }
-            $text = $read.Result
+        try {
+            if ($OutputFile) {
+                $stream = [IO.File]::Open($OutputFile, 'CreateNew', 'Write', 'None')
+                try { Read-Bounded $process.StandardOutput.BaseStream $stream 256MB } finally { $stream.Dispose() }
+                $text = $null
+            } else {
+                $stream = New-Object IO.MemoryStream
+                try {
+                    Read-Bounded $process.StandardOutput.BaseStream $stream 64KB
+                    $text = [Text.Encoding]::ASCII.GetString($stream.ToArray())
+                } finally { $stream.Dispose() }
+            }
+            if (-not $process.WaitForExit(30000) -or $process.ExitCode -ne 0) { throw 'Backup SSH request failed.' }
+            return $text
+        } finally {
+            if (-not $process.HasExited) { $process.Kill() }
+            $process.Dispose()
         }
-        if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'Backup SSH request did not finish.' }
-        if ($process.ExitCode -ne 0) { throw 'Backup SSH request failed; retry when connectivity is available.' }
-        $process.Dispose()
-        return $text
     }
     $catalog = (Remote 'list' '') | ConvertFrom-Json
-    if ($catalog.version -ne 1) { throw 'Unsupported catalog.' }
+    if ($catalog.version -ne 1 -or !$catalog.sets.Count -or $catalog.sets.Count -gt 128 -or (($catalog.sets | Sort-Object -Unique) -join ',') -cne ($catalog.sets -join ',')) { throw 'Unsupported catalog.' }
     foreach ($stamp in $catalog.sets) {
         if ($stamp -notmatch '^[0-9]{8}T[0-9]{6}Z$') { throw 'Invalid catalog set.' }
         $expected = (Remote "checksum $stamp" '').Trim()
@@ -124,6 +186,10 @@ try {
         $target = Join-Path $root ($stamp + '.p7m')
         if (Test-Path -LiteralPath $target) {
             if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Existing backup differs; preserved for inspection.' }
+            if (!(Test-Path -LiteralPath ($target+'.sha256'))) {
+                [IO.File]::WriteAllText(($target+'.sha256'), ($expected + '  ' + $stamp + ".p7m`n"), [Text.Encoding]::ASCII)
+            }
+            if (([IO.File]::ReadAllText($target+'.sha256') -split ' ')[0] -ne $expected) { throw 'Existing sidecar differs.' }
             Verify-Package $target $stamp
             continue
         }
@@ -137,5 +203,10 @@ try {
             Write-Output "Verified encrypted backup: $stamp"
         } finally { if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part } }
     }
+    Assert-Receipt $stamp $expected (Remote "ack $stamp $expected" '')
+    $receipt = Join-Path $root 'last-success.json'
+    $temp = $receipt + '.new'
+    [IO.File]::WriteAllText($temp, (@{stamp=$stamp;sha256=$expected;verified=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json))
+    if (Test-Path -LiteralPath $receipt) { [IO.File]::Replace($temp,$receipt,[Management.Automation.Language.NullString]::Value) } else { [IO.File]::Move($temp,$receipt) }
     Write-Output 'Pull complete. No local copies were pruned. VPS operations do not depend on this task.'
 } finally { $lock.Dispose() }

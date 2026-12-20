@@ -14,6 +14,11 @@ import sys
 import time
 import urllib.request
 
+import importlib.util
+spec = importlib.util.spec_from_file_location('backup_format', Path(__file__).with_name('backup-format.py'))
+fmt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fmt)
+
 def load_notify():
     spec = importlib.util.spec_from_file_location('msl_notify', Path(__file__).with_name('notify.py'))
     module = importlib.util.module_from_spec(spec)
@@ -50,13 +55,83 @@ def backup_ok(root, now=None):
         completed = dt.datetime.fromisoformat(success['completed_at']).timestamp()
         if not 0 <= now - completed <= 26 * 3600:
             return False
-        path = root / 'sets' / success['stamp']
-        if not (path.is_dir() and not path.is_symlink() and all((path / n).is_file() and not (path / n).is_symlink() for n in ('database.dump', 'keys-config.tgz', 'tables.jsonl', 'manifest.json'))):
-            return False
-        manifest = json.loads((path / 'manifest.json').read_text())
-        return manifest.get('version') == 1 and manifest.get('stamp') == success['stamp'] and set(manifest.get('files', {})) == {'database.dump', 'keys-config.tgz', 'tables.jsonl'} and all(re.fullmatch(r'[a-f0-9]{64}', v) for v in manifest['files'].values())
+        fmt.validate(root, success['stamp'])
+        return True
     except Exception:
         return False
+
+def retention_ok(root, stamps):
+    refs = set()
+    for category, limit, pattern in [('daily',7,'%Y-%m-%d'), ('weekly',4,'%G-W%V')]:
+        folder = root / category
+        links = list(folder.iterdir())
+        if folder.is_symlink() or not 0 < len(links) <= limit:
+            return False
+        for link in links:
+            stamp = link.readlink().name
+            if stamp not in stamps or link.readlink().as_posix() != '../sets/' + stamp:
+                return False
+            date = dt.datetime.strptime(stamp, '%Y%m%dT%H%M%SZ')
+            if date.strftime(pattern) != link.name:
+                return False
+            refs.add(stamp)
+    return all(s in refs for s in stamps if (root / 'sets' / s / 'metadata.json').exists())
+
+def windows_status(root, state, now):
+    try:
+        receipt = json.loads((state / 'windows-download.json').read_text())
+        stamp = receipt['stamp']
+        path = fmt.validate(root, stamp) / 'backup.p7m'
+        age = now - fmt.epoch(stamp)
+        if not fmt.epoch(stamp) <= receipt['received'] <= now or fmt.digest(path) != receipt['sha256']:
+            return 'CRITICAL'
+        return 'CRITICAL' if age >= 72*3600 else 'WARNING' if age >= 48*3600 else 'OK'
+    except Exception:
+        return 'CRITICAL'
+
+def backup_signals(root=fmt.ROOT, state=fmt.STATE):
+    result = dict(backup=False, integrity=False, retention=False, recipient=False, windows='CRITICAL')
+    try:
+        now = time.time()
+        result['recipient'] = command(['openssl','x509','-in',str(fmt.CERTIFICATE),'-noout','-checkend',str(30*86400)]).returncode == 0
+        result['windows'] = windows_status(root, state, now)
+        stamps = fmt.timestamps(root)
+        latest = json.loads((root / 'last-success.json').read_text())['stamp']
+        result['backup'] = (latest == stamps[-1] and backup_ok(root, now)
+                            and 0 <= now - fmt.epoch(latest) <= 26*3600
+                            and (root / 'sets' / latest / 'backup.p7m').is_file())
+        result['retention'] = retention_ok(root, stamps)
+        recipient = fmt.fingerprint(fmt.CERTIFICATE)
+        legacy = json.loads((root / 'legacy.json').read_text())
+        if not set(legacy) <= set(stamps):
+            return result
+        for stamp in stamps:
+            directory = fmt.validate(root, stamp)
+            if stamp in legacy:
+                cached = root / 'exports' / (stamp + '-' + fmt.digest(fmt.CERTIFICATE) + '.p7m')
+                if cached.is_symlink() or fmt.digest(cached) != legacy[stamp]:
+                    return result
+            else:
+                fmt.validate_sealed(directory, stamp, recipient)
+        fmt.atomic(state / 'integrity.json', {'verified': now, 'latest': latest, 'sets': len(stamps)})
+        result['integrity'] = True
+    except Exception:
+        pass
+    return result
+
+def locked_signals():
+    if os.name != 'posix':
+        return backup_signals()
+    import fcntl
+    lockfile = Path('/run/lock/myshoppinglist-backup.lock')
+    if not lockfile.exists():  # /run is cleared on boot.
+        return backup_signals()
+    with lockfile.open('rb') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {}  # Keep existing incident state during publication.
+        return backup_signals()
 
 def certificates_ok():
     try:
@@ -87,7 +162,7 @@ def collect():
             'memory': memory_ok(Path('/proc/meminfo').read_text()),
             'services': services.returncode == 0,
             'certificate': certificates_ok(),
-            'backup': backup_ok(Path('/var/backups/myshoppinglist')),
+            **locked_signals(),
             'backup_job': not failed_backup, 'monitor_job': True}
 
 def main():

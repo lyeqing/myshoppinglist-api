@@ -1,58 +1,36 @@
 #!/usr/bin/env python3
 """Forced SSH command: export only completed, verified, CMS-encrypted backup sets."""
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
-import tarfile
 import tempfile
 
-ROOT = Path('/var/backups/myshoppinglist')
-CERTIFICATE = Path('/etc/myshoppinglist/backup-recipient.pem')
-STAMP = re.compile(r'[0-9]{8}T[0-9]{6}Z')
-FILES = {'database.dump', 'keys-config.tgz', 'tables.jsonl'}
+import importlib.util
+spec = importlib.util.spec_from_file_location('backup_format', Path(__file__).with_name('backup-format.py'))
+fmt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fmt)
 
-def digest(path):
-    h = hashlib.sha256()
-    with path.open('rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(block)
-    return h.hexdigest()
+ROOT, CERTIFICATE, STAMP = fmt.ROOT, fmt.CERTIFICATE, fmt.STAMP
+digest, validate = fmt.digest, fmt.validate
 
 def arguments(args):
     if args == ['list']:
         return args
     if len(args) == 2 and args[0] in ('fetch', 'checksum') and STAMP.fullmatch(args[1]):
         return args
-    raise ValueError('Only list, fetch STAMP and checksum STAMP are permitted')
-
-def validate(root, stamp):
-    if not STAMP.fullmatch(stamp):
-        raise ValueError('Invalid set identity')
-    directory = root / 'sets' / stamp
-    if root.is_symlink() or (root / 'sets').is_symlink() or directory.is_symlink() or not directory.is_dir() or directory.resolve().parent != (root / 'sets').resolve():
-        raise ValueError('Unsafe set path')
-    if {p.name for p in directory.iterdir()} != FILES | {'manifest.json'}:
-        raise ValueError('Incomplete set')
-    for name in FILES | {'manifest.json'}:
-        p = directory / name
-        if p.is_symlink() or not p.is_file():
-            raise ValueError('Unsafe set member')
-    manifest = json.loads((directory / 'manifest.json').read_text())
-    if manifest.get('version') != 1 or manifest.get('stamp') != stamp or set(manifest.get('files', {})) != FILES:
-        raise ValueError('Invalid set manifest')
-    for name, value in manifest['files'].items():
-        if not re.fullmatch(r'[a-f0-9]{64}', value) or digest(directory / name) != value:
-            raise ValueError('Backup checksum mismatch')
-    return directory
+    if len(args) == 3 and args[0] == 'ack' and STAMP.fullmatch(args[1]) and re.fullmatch('[a-f0-9]{64}', args[2]):
+        return args
+    raise ValueError('Invalid backup command')
 
 def encrypted(root, stamp, certificate):
     directory = validate(root, stamp)
+    if (directory / 'backup.p7m').exists():
+        fmt.validate_sealed(directory, stamp, fmt.fingerprint(certificate))
+        return directory / 'backup.p7m'
     if not certificate.is_file() or certificate.is_symlink():
         raise ValueError('Backup recipient not installed')
     exports = root / 'exports'
@@ -63,15 +41,26 @@ def encrypted(root, stamp, certificate):
     if output.exists():
         if output.is_symlink() or not output.is_file():
             raise ValueError('Unsafe export cache')
+        history = root / 'legacy.json'
+        if history.exists() and json.loads(history.read_text()).get(stamp) != digest(output):
+            raise ValueError('Legacy export changed')
         return output
+    if (root / 'legacy.json').exists():
+        raise ValueError('Missing frozen export')
     with tempfile.TemporaryDirectory(prefix='.encrypt-', dir=root) as temp:
-        archive, sealed = Path(temp) / 'backup.tar', Path(temp) / 'sealed.p7m'
-        with tarfile.open(archive, 'w') as tar:
-            for name in sorted(FILES | {'manifest.json'}):
-                tar.add(directory / name, arcname=name, recursive=False)
-        subprocess.run(['openssl', 'cms', '-encrypt', '-binary', '-stream', '-aes256', '-outform', 'DER', '-in', str(archive), '-out', str(sealed), str(certificate)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300)
+        sealed = Path(temp) / 'sealed.p7m'
+        fmt.seal(directory, sealed, certificate)
         sealed.replace(output)
     return output
+
+def acknowledge(root, state, stamp, sha):
+    import time
+    if stamp != fmt.timestamps(root)[-1] or stamp != json.loads((root / 'last-success.json').read_text())['stamp']:
+        raise ValueError('Catalog changed')
+    path = validate(root, stamp) / 'backup.p7m'
+    if digest(path) != sha:
+        raise ValueError('Invalid receipt')
+    fmt.atomic(state / 'windows-download.json', {'stamp': stamp, 'sha256': sha, 'received': time.time()})
 
 def main():
     os.umask(0o077)
@@ -80,15 +69,30 @@ def main():
         if len(sys.argv) != 1:
             raise ValueError('Forced command only')
         original = os.environ.get('SSH_ORIGINAL_COMMAND', '')
-        if not re.fullmatch(r'list|(?:fetch|checksum) [0-9]{8}T[0-9]{6}Z', original):
+        if not re.fullmatch(r'list|ack [0-9]{8}T[0-9]{6}Z [a-f0-9]{64}|(?:fetch|checksum) [0-9]{8}T[0-9]{6}Z', original):
             raise ValueError('Invalid backup command')
         args = arguments(original.split(' '))
-        os.execvp('sudo', ['sudo', '-n', str(Path(__file__).resolve()), *args])
-    args = arguments(sys.argv[1:])
+        command = ['sudo', '-n', str(Path(__file__).resolve())]
+        if args[0] == 'ack':
+            import subprocess
+            subprocess.run(command + ['ack'], input=original.encode('ascii'), check=True, timeout=60)
+            return
+        os.execvp('sudo', command + args)
+    if sys.argv[1:] == ['ack']:
+        args = arguments(sys.stdin.buffer.read(86).decode('ascii').split(' '))
+        if args[0] != 'ack':
+            raise ValueError('Expected receipt')
+    else:
+        args = arguments(sys.argv[1:])
+        if args[0] == 'ack':
+            raise ValueError('Receipt requires stdin')
     # Same lock as retention: no pruning/partial publication while exporting.
     with open('/run/lock/myshoppinglist-backup.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args[0] == 'list':
+        if args[0] == 'ack':
+            acknowledge(ROOT, fmt.STATE, *args[1:])
+            print('ok')
+        elif args[0] == 'list':
             sets = ROOT / 'sets'
             stamps = sorted(p.name for p in sets.iterdir() if STAMP.fullmatch(p.name)) if sets.exists() else []
             for stamp in stamps:
