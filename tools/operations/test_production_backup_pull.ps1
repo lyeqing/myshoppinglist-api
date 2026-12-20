@@ -10,6 +10,9 @@ function Reject([scriptblock]$Action) {
     try { & $Action } catch { return }
     throw 'Unexpected acceptance.'
 }
+$python = (Get-Command python.exe | Select-Object -First 1).Source
+& $python -I -B -c "import sys,hashlib; print(sys.version); sys.exit(0 if hasattr(hashlib,'file_digest') else 1)"
+if ($LASTEXITCODE) { throw 'Backup verifier requires Python 3.11 or newer.' }
 $stamp='20261220T010203Z'
 Assert-Receipt $stamp ('a'*64) 'ok'
 Reject { Assert-Receipt $stamp ('a'*64) 'no' }
@@ -32,7 +35,10 @@ with tarfile.open(fileobj=data,mode='w') as tar:
 print(base64.b64encode(data.getvalue()).decode())
 '@
 foreach ($mode in 'valid','tamper','unknown') {
-    $bytes=[Convert]::FromBase64String((& python.exe -I -B -c $code $mode))
+    $encoded = & $python -I -B -c $code $mode
+    if ($LASTEXITCODE -or !$encoded) { throw "Fixture generation failed for $mode" }
+    $bytes=[Convert]::FromBase64String($encoded)
+    if ($bytes.Length -lt 1024) { throw 'Truncated synthetic archive.' }
     if ($mode -eq 'valid') { Test-BackupArchive $bytes $stamp }
     else { Reject { Test-BackupArchive $bytes $stamp } }
 }
