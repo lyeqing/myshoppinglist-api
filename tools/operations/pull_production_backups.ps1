@@ -47,7 +47,12 @@ sys.exit(0 if verify() else 1)
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
     $info.RedirectStandardError = $true
-    $proc = [Diagnostics.Process]::Start($info)
+    # Windows PowerShell inherits the console preamble for redirected stdin.
+    $previousEncoding = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        $proc = [Diagnostics.Process]::Start($info)
+    } finally { [Console]::InputEncoding = $previousEncoding }
     try {
         $errors = $proc.StandardError.ReadToEndAsync()
         $proc.StandardInput.BaseStream.Write($Bytes,0,$Bytes.Length)

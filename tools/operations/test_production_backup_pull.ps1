@@ -39,7 +39,16 @@ foreach ($mode in 'valid','tamper','unknown') {
     if ($LASTEXITCODE -or !$encoded) { throw "Fixture generation failed for $mode" }
     $bytes=[Convert]::FromBase64String($encoded)
     if ($bytes.Length -lt 1024) { throw 'Truncated synthetic archive.' }
-    if ($mode -eq 'valid') { Test-BackupArchive $bytes $stamp }
+    if ($mode -eq 'valid') {
+        $initial = [Console]::InputEncoding
+        try {
+            foreach ($bom in $true,$false) {
+                [Console]::InputEncoding = [Text.UTF8Encoding]::new($bom)
+                Test-BackupArchive $bytes $stamp
+                if ([Console]::InputEncoding.GetPreamble().Length -ne (3 * [int]$bom)) { throw 'Input encoding was not restored.' }
+            }
+        } finally { [Console]::InputEncoding = $initial }
+    }
     else { Reject { Test-BackupArchive $bytes $stamp } }
 }
 'Windows backup validation passed.'
