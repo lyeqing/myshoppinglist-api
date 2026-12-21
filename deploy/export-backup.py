@@ -44,6 +44,11 @@ def encrypted(root, stamp, certificate):
         history = root / 'legacy.json'
         if history.exists() and json.loads(history.read_text()).get(stamp) != digest(output):
             raise ValueError('Legacy export changed')
+        # Frozen copies use the same stamp, checksum and restricted fetch protocol.
+        if (root/'history').exists():
+            if fmt.verify_history(root)[stamp+'.p7m'] != digest(output):
+                raise ValueError('Frozen copy mismatch')
+            return root/'history'/(stamp+'.p7m')
         return output
     if (root / 'legacy.json').exists():
         raise ValueError('Missing frozen export')

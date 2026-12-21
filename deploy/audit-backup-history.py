@@ -12,7 +12,8 @@ def inventory(root):
     sets = fmt.timestamps(root)
     for stamp in sets:
         fmt.validate(root, stamp)
-    return dict(legacy=[s for s in sets if (root/'sets'/s/'manifest.json').exists()],
+    history = fmt.verify_history(root) if (root/'history').exists() else {}
+    return dict(history_packages=len(history),legacy=[s for s in sets if (root/'sets'/s/'manifest.json').exists()],
                 encrypted=[s for s in sets if (root/'sets'/s/'backup.p7m').exists()],
                 standalone=[p.name for p in root.glob('*.dump')],
                 exports=len(list((root/'exports').glob('*.p7m'))),

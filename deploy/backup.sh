@@ -61,6 +61,12 @@ def retain(root, stamp):
             # Legacy sets and cached exports are preserved even after reference expiry.
             if (old / 'metadata.json').is_file():
                 formats().validate_sealed(old, old.name)
+                if old.name[:8] == stamp[:8] and old.name < stamp:
+                    fmt = formats()
+                    # Preserve evidence for a valid Windows receipt across same-day rotation.
+                    receipt = (fmt.STATE if root == fmt.ROOT else root) / 'windows-download.json'
+                    if receipt.is_file() and json.loads(receipt.read_text()).get('stamp') == old.name:
+                        fmt.atomic(root/'superseded.json', dict(stamp=old.name,sha256=fmt.digest(old/'backup.p7m')))
                 shutil.rmtree(old)
 
 def formats():

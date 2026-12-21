@@ -81,9 +81,21 @@ def windows_status(root, state, now):
     try:
         receipt = json.loads((state / 'windows-download.json').read_text())
         stamp = receipt['stamp']
-        path = fmt.validate(root, stamp) / 'backup.p7m'
         age = now - fmt.epoch(stamp)
-        if not fmt.epoch(stamp) <= receipt['received'] <= now or fmt.digest(path) != receipt['sha256']:
+        directory = root/'sets'/stamp
+        if directory.exists() or directory.is_symlink():
+            digest = fmt.digest(fmt.validate(root,stamp)/'backup.p7m')
+        else:
+            # Only normal same-day supersession can preserve a missing receipt target.
+            marker = json.loads((root/'superseded.json').read_text())
+            day = dt.datetime.strptime(stamp,'%Y%m%dT%H%M%SZ').date()
+            link = (root/'daily'/day.isoformat()).readlink()
+            if (marker['stamp'] != stamp or link.as_posix() != '../sets/'+link.name
+                    or link.name[:8]!=stamp[:8] or link.name<=stamp):
+                return 'CRITICAL'
+            fmt.validate_sealed(fmt.validate(root,link.name),link.name)
+            digest = marker['sha256']
+        if not fmt.epoch(stamp) <= receipt['received'] <= now or digest != receipt['sha256']:
             return 'CRITICAL'
         return 'CRITICAL' if age >= 72*3600 else 'WARNING' if age >= 48*3600 else 'OK'
     except Exception:
@@ -113,6 +125,8 @@ def backup_signals(root=fmt.ROOT, state=fmt.STATE):
                     return result
             else:
                 fmt.validate_sealed(directory, stamp, recipient)
+        if root == fmt.ROOT or (root/'history').exists():
+            fmt.verify_history(root)
         fmt.atomic(state / 'integrity.json', {'verified': now, 'latest': latest, 'sets': len(stamps)})
         result['integrity'] = True
     except Exception:

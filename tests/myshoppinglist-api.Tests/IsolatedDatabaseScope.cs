@@ -14,11 +14,23 @@ internal sealed class IsolatedDatabaseScope : IAsyncDisposable
 
     private IsolatedDatabaseScope(string connection) => originalConnection = connection;
 
+    internal static string RequireDisposableTarget(string value)
+    {
+        var target = new NpgsqlConnectionStringBuilder(value);
+        if (target.Host is not ("127.0.0.1" or "localhost" or "::1")
+            || !System.Text.RegularExpressions.Regex.IsMatch(target.Database ?? "",
+                @"\AMyShoppingList[A-Za-z0-9_]*Test\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            || !string.IsNullOrEmpty(target.Options))
+            throw new InvalidOperationException("Use a loopback MyShoppingList test database ending in Test.");
+        return target.Database!;
+    }
+
     public static async Task<IsolatedDatabaseScope> CreateAsync()
     {
         var original = Environment.GetEnvironmentVariable(Variable);
         if (string.IsNullOrWhiteSpace(original))
             throw new InvalidOperationException("A PostgreSQL test connection is required.");
+        RequireDisposableTarget(original);
         var scope = new IsolatedDatabaseScope(original);
         await scope.SchemaCommandAsync($"CREATE SCHEMA \"{scope.schema}\"");
         try
@@ -53,6 +65,10 @@ internal sealed class IsolatedDatabaseScope : IAsyncDisposable
     {
         await using var connection = new NpgsqlConnection(originalConnection);
         await connection.OpenAsync();
+        await using var identity = new NpgsqlCommand("SELECT current_database()", connection);
+        if (!string.Equals(await identity.ExecuteScalarAsync() as string,
+                RequireDisposableTarget(originalConnection), StringComparison.Ordinal))
+            throw new InvalidOperationException("Unexpected PostgreSQL database.");
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync();
     }

@@ -1,6 +1,8 @@
-param([Parameter(Mandatory=$true)][string]$PostgresBin, [string]$Package)
+param([Parameter(Mandatory=$true)][string]$PostgresBin, [string]$Package, [switch]$AllowEmptyLegacyKeyring, [string]$HistoryDigest)
 $ErrorActionPreference='Stop'
+if (($HistoryDigest -or $AllowEmptyLegacyKeyring) -and !$Package) { throw 'Select a recovery package.' }
 if ($Package) {
+    $mode = if ($HistoryDigest) { 'history' } elseif ($AllowEmptyLegacyKeyring) { 'legacy' } else { 'regular' }
     $recovery = @'
 import sys, os, io, tarfile, json, secrets, tempfile, subprocess, socket, pathlib, re, hashlib, ssl
 from pathlib import Path
@@ -42,14 +44,55 @@ def check_config(data):
                 key = xml.fromstring(tar.extractfile(item).read())
                 require(key.tag == 'key' and key.get('id') == path.stem[4:])
                 count += 1
-    require(cert and count and pathlib.PurePosixPath('etc/myshoppinglist/backend.env') in paths)
+    require(cert and pathlib.PurePosixPath('var/lib/myshoppinglist/keys') in paths and pathlib.PurePosixPath('etc/myshoppinglist/backend.env') in paths)
     return count
+def unique(items):
+    require(len(items)==len(dict(items)))
+    return dict(items)
+
+def verify_history(data):
+    contents = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
+        for info in tar:
+            name = info.name
+            require(info.type in (b'0',b'\0') and not info.sparse and name not in contents
+                    and len(contents)<50 and 0<=info.size<=len(data)
+                    and re.fullmatch(r'[A-Za-z0-9_./-]+',name)
+                    and all(p not in ('','.','..') for p in name.split('/')))
+            contents[name] = tar.extractfile(info).read()
+        require(not any(data[tar.offset:]))
+    manifest=json.loads(contents.pop('manifest.json'),object_pairs_hook=unique)
+    require(manifest['version']==1 and len(contents)==49)
+    require(manifest['files']=={n:hashlib.sha256(v).hexdigest() for n,v in contents.items()})
+    require(re.fullmatch(r'msl_refresh_rehearsal_[0-9]{14}',manifest['database']))
+    cut=manifest['cutover']
+    require(re.fullmatch(r'cutover-[0-9]{8}T[0-9]{6}Z\.dump',cut))
+    setup=set(contents)-{cut,'rehearsal.dump','rehearsal.jsonl'}
+    require(len(setup)==46 and len({n.split('/')[1] for n in setup})==8
+            and all(n.startswith('setup/') for n in setup))
+    original='setup/'+cut[:-5]+'/'
+    require(contents[cut]==contents[original+'MyShoppingList.dump'])
+    print('Verified 46 historical files across 8 setup directories')
+    for name,source in [(cut,original+'tables.jsonl'),('rehearsal.dump','rehearsal.jsonl')]:
+        print('Cutover' if name==cut else 'Residual rehearsal')
+        restore(contents[name],[json.loads(line) for line in contents[source].splitlines()],0)
+
 def recover():
     require(run('pg_restore','--version').split()[2].startswith(b'18.'))
-    with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read(268435457)),mode='r:') as tar:
+    data = sys.stdin.buffer.read(268435457)
+    require(len(data)<=268435456)
+    if sys.argv[3]=='history':
+        return verify_history(data)
+    with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as tar:
         expected = [json.loads(line) for line in tar.extractfile('tables.jsonl').read().splitlines()]
         keys = check_config(tar.extractfile('keys-config.tgz').read())
         dump = tar.extractfile('database.dump').read()
+        if not keys:
+            require(sys.argv[3]=='legacy' and expected and 'schema' not in expected[0])
+            print('DATABASE ONLY: no archived key file')
+    restore(dump,expected,keys)
+
+def restore(dump,expected,keys):
     require(expected)
     query = r"""
 SET LOCAL TIME ZONE 'UTC';
@@ -97,12 +140,17 @@ except Exception as error:
         $info = New-Object Diagnostics.ProcessStartInfo
         $info.FileName = (Get-Command python.exe | Select-Object -First 1).Source
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($recovery))
-        $info.Arguments = '-I -B -c "import base64;exec(base64.b64decode(''' + $encoded + '''))" "' + $PostgresBin + '" "D:\Backups\MyShoppingList"'
+        $info.Arguments = '-I -B -c "import base64;exec(base64.b64decode(''' + $encoded + '''))" "' + $PostgresBin + '" "D:\Backups\MyShoppingList" ' + $mode
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
         $info.RedirectStandardOutput = $true
-        $proc = [Diagnostics.Process]::Start($info)
+        # Windows PowerShell inherits the console preamble for redirected stdin.
+        $previousEncoding = [Console]::InputEncoding
+        try {
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+            $proc = [Diagnostics.Process]::Start($info)
+        } finally { [Console]::InputEncoding = $previousEncoding }
         try {
             $proc.StandardInput.BaseStream.Write($Archive,0,$Archive.Length)
             $proc.StandardInput.BaseStream.Close()
@@ -111,7 +159,11 @@ except Exception as error:
             if ($proc.ExitCode) { throw 'Isolated restore failed. Check protected temporary directory.' }
         } finally { $proc.Dispose() }
     }
-    & (Join-Path $PSScriptRoot 'pull_production_backups.ps1') -VerifyOnly $Package -VerifiedAction $action
+    if ($HistoryDigest) {
+        & (Join-Path $PSScriptRoot 'verify_backup_history.ps1') -Package $Package -Expected $HistoryDigest -Verify $action
+    } else {
+        & (Join-Path $PSScriptRoot 'pull_production_backups.ps1') -VerifyOnly $Package -VerifiedAction $action
+    }
     return
 }
 

@@ -26,3 +26,18 @@ Verify shutdown and absence of the newly created `.restore-*` workspace. After a
 ## Actual recovery requires separate approval
 
 Freeze writers, preserve a current fallback, verify a trusted target and storage, reconstruct restricted roles, review configuration and keys in isolation, reconcile grants and compare all available fingerprints. Test sign-in and representative account/list access under supervision before routing traffic. Retain rollback evidence. The current D: copy shares the workstation failure domain. A replacement-computer test and an independently protected copy remain outstanding.
+
+## Historical packages
+
+For historical exports, verify the protected copy against the original encrypted package and its source manifest. Use the ordinary timestamped path in the main protected directory for the regular command above. If recovery starts with only the history copy, first re-establish the recipient identity and stage the selected timestamp and matching sidecar in an empty protected recovery destination. Never overwrite an existing package.
+
+The oldest legacy export predates the first archived application key. Only for a verified legacy package whose key directory was known to be empty, add `-AllowEmptyLegacyKeyring` to the package command. This still verifies the database, expected directory, recipient and archived configuration. It cannot establish application identity continuity. Never use this exception to bypass unexpected key loss.
+
+For the combined historical package obtain the SHA-256 value for recovery.p7m from the trusted protected source index and compare it independently. With that digest and the PostgreSQL 18 binaries available, run the following from the API checkout.
+
+```powershell
+$digest = Read-Host 'Trusted recovery package SHA-256'
+& .\tools\operations\verify_backup_restore.ps1 -PostgresBin 'D:\PostgreSQL\bin' -Package 'D:\Backups\MyShoppingList\History\recovery.p7m' -HistoryDigest $digest
+```
+
+The verifier checks the exact input location and encrypted digest before decryption, validates the member list, paths and checksums in memory, then compares the duplicate cutover dump and restores each database separately. The cutover has public-table evidence only. The residual rehearsal includes schema-qualified evidence. Zero key files in these database-only results is expected. The setup files are integrity checked as bytes. No configurations, credentials, ownership or grants are activated. Verify both aggregate results and removal of temporary clusters. Preserve any failed package for investigation and never extract an unknown setup archive over a running service.

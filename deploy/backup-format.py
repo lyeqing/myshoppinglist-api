@@ -30,13 +30,15 @@ def fingerprint(cert):
     raw = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-outform', 'DER'], timeout=10)
     return hashlib.sha256(raw).hexdigest()
 
-def seal(directory, output, cert):
+def seal(directory, output, cert, members=None):
     # Only a pipe carries the unencrypted outer tar. Check both producers.
     with subprocess.Popen(['openssl', 'cms', '-encrypt', '-binary', '-stream', '-aes256',
                            '-outform', 'DER', '-out', str(output), str(cert)],
                           stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as cms:
         with tarfile.open(fileobj=cms.stdin, mode='w|', format=tarfile.USTAR_FORMAT) as tar:
-            for name in sorted(FILES | {'manifest.json'}):
+            for name in sorted(members if members is not None else FILES | {'manifest.json'}):
+                if Path(name).is_absolute() or '..' in Path(name).parts or (directory/name).is_symlink():
+                    raise ValueError('Unsafe archive path')
                 tar.add(directory / name, arcname=name, recursive=False)
         cms.stdin.close()
         if cms.wait(timeout=300) or not 0 < output.stat().st_size <= LIMIT:
@@ -58,6 +60,29 @@ def validate_sealed(directory, stamp, recipient=None):
             or (directory / 'SHA256SUMS').read_text() != sha + '  backup.p7m\n'):
         raise ValueError('Invalid encrypted backup')
     return directory
+
+def verify_history(root):
+    """Independent frozen inventory. No fallback to a missing or partial archive."""
+    folder = root/'history'
+    index = folder/'index.json'
+    if folder.is_symlink() or index.is_symlink() or not index.is_file() or index.stat().st_size > 65536:
+        raise ValueError('Invalid history index')
+    catalog = json.loads(index.read_text())
+    expected = catalog['files']
+    if (catalog.get('version') != 1 or 'recovery.p7m' not in expected
+            or set(p.name for p in folder.iterdir()) != set(expected) | {'index.json'}):
+        raise ValueError('Incomplete archive')
+    for name, sha in expected.items():
+        p = folder/name
+        if (not re.fullmatch(r'(?:recovery|[0-9]{8}T[0-9]{6}Z)\.p7m',name)
+                or p.is_symlink() or not p.is_file() or not 0 < p.stat().st_size <= LIMIT or digest(p) != sha):
+            raise ValueError('History integrity failure')
+    legacy = json.loads((root/'legacy.json').read_text())
+    if set(expected) != {'recovery.p7m'} | {s+'.p7m' for s in legacy}:
+        raise ValueError('Unexpected archive member')
+    if not legacy or any(expected.get(s+'.p7m') != h for s,h in legacy.items()):
+        raise ValueError('Historical timestamp mismatch')
+    return expected
 
 def timestamps(root):
     return sorted(p.name for p in (root / 'sets').iterdir() if STAMP.fullmatch(p.name))

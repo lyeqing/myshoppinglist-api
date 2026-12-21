@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from a reviewed, root-only staging directory with the existing checksums.
 set -euo pipefail
-[[ $EUID == 0 && $# == 1 && $1 == --approved && $(stat -c %u:%a .) == 0:700 ]]
+[[ $EUID == 0 && $# == 1 && ( $1 == --approved || $1 == --history-approved ) && $(stat -c %u:%a .) == 0:700 ]]
 umask 077
 lib=/usr/local/libexec/myshoppinglist
 root=/var/backups/myshoppinglist
@@ -15,6 +15,38 @@ for unit in myshoppinglist-{backup,monitor}.service; do
   [[ $(systemctl show -p ActiveState --value "$unit") == inactive ]]
 done
 sha256sum -c previous.sha256
+if [[ $1 == --history-approved ]]; then
+  [[ -f $root/legacy.json && -f $lib/backup-format.py && -d $root/history ]]
+  python3 -IB - <<'PY'
+import runpy
+from pathlib import Path
+fmt = runpy.run_path('backup-format.py')
+fmt['verify_history'](fmt['ROOT'])
+for p in Path('.').glob('*.py'):
+    compile(p.read_text(), str(p), 'exec')
+PY
+  bash -n backup.sh
+  rollback=$(mktemp -d /root/myshoppinglist-backup-rollback-XXXXXXXX)
+  echo "Protected history rollback $rollback"
+  components=(backup-format.py audit-backup-history.py export-backup.py backup.sh monitor.py)
+  for f in "${components[@]}"; do
+    cp -a "$lib/$f" "$rollback/"
+    install -o root -g root -m 0755 "$f" "$lib/.$f.new"
+  done
+  restore_previous() {
+    for f in "${components[@]}"; do
+      cp -a "$rollback/$f" "$lib/.$f.rollback"
+      mv -T "$lib/.$f.rollback" "$lib/$f"
+    done
+  }
+  trap restore_previous ERR
+  for f in "${components[@]}"; do
+    mv -T "$lib/.$f.new" "$lib/$f"
+    cmp "$f" "$lib/$f"
+  done
+  trap - ERR
+  exit 0
+fi
 [[ ! -e $root/legacy.json && ! -e $lib/backup-format.py ]]
 visudo -cf sudoers/myshoppinglist-backup
 visudo -c >/dev/null

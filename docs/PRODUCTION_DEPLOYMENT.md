@@ -176,6 +176,12 @@ Prefer compatible additive schema changes. Destructive restores/down migrations 
 - Operational commands: systemctl status myshoppinglist-frontend/myshoppinglist-backend; journalctl -u myshoppinglist-backend; systemctl list-timers 'myshoppinglist-*'; df -h /; ss -lnt; nginx -t. Never print service environments/private payloads for diagnostics.
 - Rotate deployment keys independently; test replacements before removing old keys. Rotate shared ingress consistently across all three components during approved maintenance. Keep old decryption certificates until dependent keys/payloads/grants retire.
 
+## Historical recovery and test isolation
+
+The history-aware upgrade requires a verified archive before activation. Follow [historical protection](BACKUP_HARDENING.md#historical-protection-on-21-december-2026) and [recovery](BACKUP_RECOVERY.md#historical-packages). The production integrity monitor requires all frozen packages, the nine original sets and matching export cache. Historical removal and access changes require a separate decision.
+
+The isolated schema test helper requires an explicit loopback PostgreSQL connection, a database named MyShoppingList followed by an optional alphanumeric or underscore identifier and the suffix Test, and no startup Options. It checks the connected database before schema commands. Use dedicated disposable credentials and matching application test settings. Never point this suite at a live database or a production restore. This guard covers the isolated schema helper only. The read-only inventory cannot exclude dynamic SQL, external clients or schedules outside the inspected scope.
+
 ## Windows recovery and external uptime setup
 
 The pull script is `tools/operations/pull_production_backups.ps1`; its installed copy is `D:\Backups\MyShoppingList\pull_production_backups.ps1`. Run it under the same Windows user who owns the recovery certificate. Manual retry:
