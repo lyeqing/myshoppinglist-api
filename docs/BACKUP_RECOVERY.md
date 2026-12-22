@@ -41,3 +41,15 @@ $digest = Read-Host 'Trusted recovery package SHA-256'
 ```
 
 The verifier checks the exact input location and encrypted digest before decryption, validates the member list, paths and checksums in memory, then compares the duplicate cutover dump and restores each database separately. The cutover has public-table evidence only. The residual rehearsal includes schema-qualified evidence. Zero key files in these database-only results is expected. The setup files are integrity checked as bytes. No configurations, credentials, ownership or grants are activated. Verify both aggregate results and removal of temporary clusters. Preserve any failed package for investigation and never extract an unknown setup archive over a running service.
+
+## Independent retrieval rehearsal
+
+Retrieve the exact version from the approved private store with the verification identity. Use an independent source digest and the designated protected recovery directory. Replace the stamp and digest with the selected trusted values.
+
+```powershell
+$stamp = '<UTC-stamp>'
+$expected = Read-Host 'Trusted encrypted package SHA-256'
+& .\tools\operations\verify_backup_restore.ps1 -PostgresBin 'D:\PostgreSQL\bin' -Package "D:\Backups\Cloud\RecoveryTests\myshoppinglist\$stamp\$stamp.p7m" -CloudDigest $expected
+```
+
+For the combined archive use the recovery subpath `myshoppinglist\history\recovery.p7m` with its own independent digest. A cloud copy must pass location, ciphertext and inner manifest checks before its isolated restore. Do not use an empty-keyring exception with the cloud path. The key reference stays in the original protected application directory. Never restore over a running database or execute archived setup scripts.

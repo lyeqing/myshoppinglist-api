@@ -2,15 +2,26 @@
 param(
     [Parameter(Mandatory=$true)][string]$Package,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Expected,
-    [Parameter(Mandatory=$true)][scriptblock]$Verify
+    [Parameter(Mandatory=$true)][scriptblock]$Verify,
+    [switch]$CloudCopy
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 $base = 'D:\Backups\MyShoppingList'
 $directory = Join-Path $base 'History'
 $file = [IO.Path]::GetFullPath($Package)
-if ($file -ne (Join-Path $directory 'recovery.p7m')) { throw 'Use the protected history package.' }
-foreach ($path in $base,$directory,$file) {
+$parents = @()
+if ($CloudCopy) {
+    $parent='D:\Backups\Cloud\RecoveryTests\myshoppinglist'
+    $parents=@('D:\Backups\Cloud','D:\Backups\Cloud\RecoveryTests',$parent)
+    $stamp=[IO.Path]::GetFileNameWithoutExtension($file)
+    if ($stamp -ceq 'recovery') { $stamp='history'; $name='recovery.p7m' }
+    elseif ($stamp -cmatch '^[0-9]{8}T[0-9]{6}Z\z') { $name=$stamp+'.p7m' }
+    else { throw 'Invalid recovery identity.' }
+    $directory=Join-Path $parent $stamp
+} else { $name='recovery.p7m' }
+if ($file -ne (Join-Path $directory $name)) { throw 'Use the protected recovery package.' }
+foreach ($path in @($base,$directory,$file)+$parents) {
     if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point.' }
 }
 if ((Get-Item -LiteralPath $file).Length -gt 256MB) { throw 'Oversized history package.' }

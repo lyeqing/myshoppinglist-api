@@ -37,3 +37,9 @@ For this transition, create and verify history **before** activating the history
 The integrity signal covers the historical index and every indexed ciphertext. The same restricted timestamp fetch returns the frozen export after validating it against its original digest. The combined setup and database package remains administrator-only. A verified Windows receipt can remain current when normal same-day rotation replaces its target. The monitor requires matching supersession evidence and a newer verified daily link. Snapshot age still drives both thresholds. Missing or corrupt evidence raises an alert.
 
 Always preserve the legacy catalog, cached exports and source sets until a separately reviewed catalog transition removes those dependencies. Deleting a source in isolation will break verification. Keep Windows copies and private recovery material outside Git. The same computer and VPS remain separate copies with no independent deletion protection.
+
+## Independent Windows upload
+
+An optional separate Windows worker can publish verified encrypted packages to a dedicated private US West B2 bucket. The upload job consumes the existing verified receipt and checks the timestamped sidecars. It handles the historical recovery archive separately and rejects conflicting duplicates. The VPS never stores these cloud keys. Its ordinary Windows acknowledgement proves only the local pull.
+
+Configure default 30-day compliance retention before any real upload. Do not allow automated deletion, retention overrides or bucket administration. Verify the exact protected version by retrieval and SHA-256. Monitor the separate local task, status age, provider limits and failures. Longer weekly, monthly and historical retention is operational while automatic pruning is disabled. The local workstation requires a logged-in session. Preserve trusted digests and independent recovery keys.

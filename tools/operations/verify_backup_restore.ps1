@@ -1,8 +1,14 @@
-param([Parameter(Mandatory=$true)][string]$PostgresBin, [string]$Package, [switch]$AllowEmptyLegacyKeyring, [string]$HistoryDigest)
+param([Parameter(Mandatory=$true)][string]$PostgresBin, [string]$Package, [switch]$AllowEmptyLegacyKeyring, [string]$HistoryDigest, [string]$CloudDigest)
 $ErrorActionPreference='Stop'
-if (($HistoryDigest -or $AllowEmptyLegacyKeyring) -and !$Package) { throw 'Select a recovery package.' }
+if ($CloudDigest -and ($HistoryDigest -or $AllowEmptyLegacyKeyring)) { throw 'Select one verification mode.' }
+if (($HistoryDigest -or $CloudDigest -or $AllowEmptyLegacyKeyring) -and !$Package) { throw 'Select a recovery package.' }
 if ($Package) {
     $mode = if ($HistoryDigest) { 'history' } elseif ($AllowEmptyLegacyKeyring) { 'legacy' } else { 'regular' }
+    if ($CloudDigest) {
+        $mode = [IO.Path]::GetFileNameWithoutExtension($Package)
+        if ($mode -ceq 'recovery') { $mode='history' }
+        elseif ($mode -cnotmatch '^[0-9]{8}T[0-9]{6}Z\z') { throw 'Invalid recovery identity.' }
+    }
     $recovery = @'
 import sys, os, io, tarfile, json, secrets, tempfile, subprocess, socket, pathlib, re, hashlib, ssl
 from pathlib import Path
@@ -84,6 +90,19 @@ def recover():
     if sys.argv[3]=='history':
         return verify_history(data)
     with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as tar:
+        if sys.argv[3] not in ('regular','legacy'):
+            names={'database.dump','tables.jsonl','keys-config.tgz'}
+            hashes={}
+            manifest=None
+            for member in tar:
+                require(member.type in (b'0',b'\0') and not member.sparse and 0<member.size<=len(data))
+                if member.name=='manifest.json' and manifest is None and member.size<8192:
+                    manifest=json.loads(tar.extractfile(member).read(),object_pairs_hook=unique)
+                else:
+                    require(member.name in names and member.name not in hashes)
+                    hashes[member.name]=hashlib.file_digest(tar.extractfile(member),'sha256').hexdigest()
+            require(not any(data[tar.offset:]) and set(hashes)==names)
+            require(manifest==dict(version=1,stamp=sys.argv[3],files=hashes))
         expected = [json.loads(line) for line in tar.extractfile('tables.jsonl').read().splitlines()]
         keys = check_config(tar.extractfile('keys-config.tgz').read())
         dump = tar.extractfile('database.dump').read()
@@ -159,7 +178,9 @@ except Exception as error:
             if ($proc.ExitCode) { throw 'Isolated restore failed. Check protected temporary directory.' }
         } finally { $proc.Dispose() }
     }
-    if ($HistoryDigest) {
+    if ($CloudDigest) {
+        & (Join-Path $PSScriptRoot 'verify_backup_history.ps1') -Package $Package -Expected $CloudDigest -Verify $action -CloudCopy
+    } elseif ($HistoryDigest) {
         & (Join-Path $PSScriptRoot 'verify_backup_history.ps1') -Package $Package -Expected $HistoryDigest -Verify $action
     } else {
         & (Join-Path $PSScriptRoot 'pull_production_backups.ps1') -VerifyOnly $Package -VerifiedAction $action
