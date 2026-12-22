@@ -53,3 +53,11 @@ $expected = Read-Host 'Trusted encrypted package SHA-256'
 ```
 
 For the combined archive use the recovery subpath `myshoppinglist\history\recovery.p7m` with its own independent digest. A cloud copy must pass location, ciphertext and inner manifest checks before its isolated restore. Do not use an empty-keyring exception with the cloud path. The key reference stays in the original protected application directory. Never restore over a running database or execute archived setup scripts.
+
+## Timed and fallback recovery
+
+1. Record incident time in UTC. Preserve the suspect source and stop writes only with incident approval. Determine whether an older clean point is needed. For a missing or invalid latest version, select one complete earlier package with an independent digest. Record its age and potential lost transactions.
+2. Retrieve through a restricted reader. Check the exact timestamp, SHA-256 and package contents. Reject missing private credentials, unsafe paths or mismatched references. Keep the recovery identity off application hosts. On workstation loss use a trusted replacement, recover the original private identity and provision fresh reader credentials.
+3. Run the appropriate package verifier above. A cloud run reports integrity and decryption milliseconds, plus restore and validation milliseconds per database. Current packages also report configuration checks. Historical restores report archive verification and separate cutover and residual checks. Keep detailed evidence private and record wall time independently to include download, process startup and cleanup.
+4. Compare all recorded schema-qualified table fingerprints, migrations and key evidence. Older packages may cover fewer schemas. Never treat a historical database without its own matching key material as a complete replacement. Preserve all newer valid writes for reconciliation.
+5. Stop on failure. Check the disposable cluster is stopped and investigate working directories privately. Retry only after establishing trust in the next candidate. Do not direct rehearsal commands at the running application. Use the deployment recovery checklist for a separately authorised cutover.

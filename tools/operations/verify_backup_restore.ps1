@@ -10,6 +10,7 @@ if ($Package) {
         elseif ($mode -cnotmatch '^[0-9]{8}T[0-9]{6}Z\z') { throw 'Invalid recovery identity.' }
     }
     $recovery = @'
+import time
 import sys, os, io, tarfile, json, secrets, tempfile, subprocess, socket, pathlib, re, hashlib, ssl
 from pathlib import Path
 
@@ -57,6 +58,7 @@ def unique(items):
     return dict(items)
 
 def verify_history(data):
+    started = time.monotonic()
     contents = {}
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
         for info in tar:
@@ -78,6 +80,7 @@ def verify_history(data):
             and all(n.startswith('setup/') for n in setup))
     original='setup/'+cut[:-5]+'/'
     require(contents[cut]==contents[original+'MyShoppingList.dump'])
+    print('HistoryValidationMs=%d' % round((time.monotonic()-started)*1000))
     print('Verified 46 historical files across 8 setup directories')
     for name,source in [(cut,original+'tables.jsonl'),('rehearsal.dump','rehearsal.jsonl')]:
         print('Cutover' if name==cut else 'Residual rehearsal')
@@ -104,7 +107,9 @@ def recover():
             require(not any(data[tar.offset:]) and set(hashes)==names)
             require(manifest==dict(version=1,stamp=sys.argv[3],files=hashes))
         expected = [json.loads(line) for line in tar.extractfile('tables.jsonl').read().splitlines()]
+        checking = time.monotonic()
         keys = check_config(tar.extractfile('keys-config.tgz').read())
+        print('ConfigMs=%d' % round((time.monotonic()-checking)*1000))
         dump = tar.extractfile('database.dump').read()
         if not keys:
             require(sys.argv[3]=='legacy' and expected and 'schema' not in expected[0])
@@ -132,10 +137,13 @@ FROM pg_tables WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema'
         (work/'pass').unlink()
         run('pg_ctl','-D',cluster,'-l',work/'server.log','-o','-h 127.0.0.1 -p '+env['PGPORT'],'-w','start')
         require(Path(sql('show data_directory;')).resolve() == cluster.resolve())
+        started = time.monotonic()
         run('pg_restore','-w','--exit-on-error','--no-owner','--no-privileges','-d','postgres',data=dump, timeout=600)
+        restored = time.monotonic()
         actual = [json.loads(row) for row in sql('BEGIN READ ONLY;\n'+query+'\nCOMMIT;').splitlines()]
         require(actual == expected)
         migrations = int(sql('SELECT count(*) FROM "__EFMigrationsHistory";'))
+        print('RestoreMs=%d ValidationMs=%d' % (round((restored-started)*1000),round((time.monotonic()-restored)*1000)))
         print('Verified tables=%d rows=%d migrations=%d key_files=%d' % (len(actual),sum(r['rows'] for r in actual),migrations,keys))
     finally:
         if (cluster/'postmaster.pid').exists():

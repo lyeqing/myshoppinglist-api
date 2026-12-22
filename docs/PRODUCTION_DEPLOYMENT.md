@@ -359,3 +359,9 @@ For recovery, retain the current production database and key ring when rolling b
 ## Independent storage boundary
 
 The optional cloud copy is operated separately on Windows after a verified download. No production deployment, additional public endpoint or server-side cloud credential is required. Keep the operator's protected recovery identity separate from encrypted objects. Verify cloud health and version retention independently of VPS readiness. See [backup operations](BACKUP_HARDENING.md#independent-windows-upload) and [retrieval rehearsals](BACKUP_RECOVERY.md#independent-retrieval-rehearsal).
+
+## Recovery before traffic
+
+For a shared-host incident, preserve evidence, verify provider and repository access and recover the live service before lower-priority staging workloads. Rebuild from a trusted operating system with fresh host identity. Restore least-privilege database roles, extensions, service users and private storage. Keep public routing, schedulers and outbound notifications disabled during validation. Follow [backup recovery](BACKUP_RECOVERY.md) for isolated checks before an authorised live restore.
+
+Match the backend and frontend artifacts to the database generation. Restore only the corresponding key ring. Review settings and rotate exposed credentials after compromise. Check backend readiness, frontend connectivity, authentication, cross-account isolation and list operations using controlled synthetic data in isolation. Test proxy configuration and certificates, reconcile later writes and obtain approval before routing users. Re-establish timers, notifications, pull receipts and independent backup verification. If validation fails, keep traffic closed and retain the previous environment. A reverse cutover requires a new reconciliation decision once writes have resumed.

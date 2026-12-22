@@ -43,3 +43,9 @@ Always preserve the legacy catalog, cached exports and source sets until a separ
 An optional separate Windows worker can publish verified encrypted packages to a dedicated private US West B2 bucket. The upload job consumes the existing verified receipt and checks the timestamped sidecars. It handles the historical recovery archive separately and rejects conflicting duplicates. The VPS never stores these cloud keys. Its ordinary Windows acknowledgement proves only the local pull.
 
 Configure default 30-day compliance retention before any real upload. Do not allow automated deletion, retention overrides or bucket administration. Verify the exact protected version by retrieval and SHA-256. Monitor the separate local task, status age, provider limits and failures. Longer weekly, monthly and historical retention is operational while automatic pruning is disabled. The local workstation requires a logged-in session. Preserve trusted digests and independent recovery keys.
+
+## Incident readiness
+
+Keep a recovery register outside the host and source control. Record approved release revisions, schema generation, trusted package digests, public certificate fingerprints, ownership and grant requirements, protected configuration sources and access recovery procedures. Keep the private key and its password separately recoverable. Test replacement credentials and decryption before retiring an old identity. Review recovery after schema, key or infrastructure changes.
+
+Compare the event time to the selected backup creation time. A successful pull or upload cannot make an old source more recent. Distinguish a successful isolated data restore from the time to rebuild and validate a service. Never automatically select a fallback if its origin, age or consistency is uncertain.
